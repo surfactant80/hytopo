@@ -1,5 +1,42 @@
 # HyTopo 更新说明
 
+## 1.1.1 — 笼结构有向转变路径
+
+- 在转变矩阵之外提供有向弦图和双向镜像频率图。双向转变分别标频率，表格保留所有观测边。频率分母使用首末分析帧之间的时间，包括首个笼出现前和最后一个笼消失后的区间；缺少有效时长时只展示次数。
+- 精简模式新增细分到笼型的客体位点转变，包括完整笼之间的变化。位点变化未经平滑，与笼寿命追踪不是同一统计量。完整模式同时输出原始位点表，路径图使用追踪网络。
+- 更新中英文使用说明、wheel 元数据和 GitHub 引用信息，推荐引用 [Chen 等发表于 Energy & Fuels 的正式论文](https://doi.org/10.1021/acs.energyfuels.6c04935)。软件仍按 LGPL-3.0-or-later 发布。
+- 完整笼按相同笼型和相同骨架节点记录连续观测段、单帧占比、边界删失和条件寿命区间，不把单帧解释成零寿命。
+- 请使用新的输出目录。旧检查点没有细分位点计数，不能跨版本续跑。
+
+## 1.1.0 — 初态识别、独立发射与可复现报告
+
+### 一条命令分析
+
+- `python -m hytopo ARAS1`：读 `ARAS1.tpr` 与 `ARAS1.xtc`。`python -m hytopo ../nucleation/npt --stop 5001`：分析前 5,001 帧。默认精简模式不写全量壳层、逐原子标签或每帧 PDB，不启用常规寿命/晶相分析。加 `--nucleus-path` 可保留完整输出；建议同时设置 `--no-cage-pdb --no-hop-pdb --no-labels` 控制体积。旧式 `-top`、`-traj` 仍按显式参数执行。
+- 前缀模式识别 SOL/HOH/WAT/TIP3/TIP4/TIP4P 水的 OW/O/OH2 和 CH4/Me/THF/CP/CO2/CYC5/C5H10 残基。核对控制台实际选择。混合物、特殊残基或离子骨架请显式选择。不能把未选择客体理解成空笼。
+- `--template auto` 检查原始轨迹起始最多三帧（不是 `--start` 截取后的第一帧）。每帧最大共享面完整笼团簇至少 8 笼，且相对首帧保留至少一半骨架水，才跳过自发成核判定。证据在 `05_nucleation/template_check.json`。单帧结构只有空间证据。小模板、已生长晶体或截断轨迹可指定 `--template present`；确认无模板而希望强制分析用 `--template absent`。判据不区分人为模板和输入前已生成的晶体。不同设置请使用不同输出目录。
+- `02_cages/site_flux.tsv` 及 `site_transitions.tsv` 按同一客体位点统计相邻采样帧的状态变化，未匹配不等于液态。`08_plots/site_pathways` 正负方向分别为进入/退出完整笼，不是宏观成核/分解速率。热波动和采样间隔影响计数。图同时输出可编辑 PDF、SVG 和 400 dpi PNG。笼型按累计出现数展示前四类，其余合并；原始表不聚合。HTML 含中文摘要，英文文本同时保留。
+
+### Committor Analysis：先校验，再发射
+
+```bash
+python -m hytopo committor check ../nucleation/npt
+# 以下命令仅在找回匹配的原始生产输入、验证 A/B 后使用。
+python -m hytopo committor prepare ../nucleation/npt --frame 2198
+python -m hytopo committor run shots_npt_2198 --limit 2
+python -m hytopo committor score shots_npt_2198
+```
+
+1. 需要同前缀 `.xtc .tpr .mdp`，以及同名或该目录唯一 `.top`（或 `--topology`）和全部依赖。使用 GROMACS `gmx`，WSL 也可调用 `gmx.exe`。校验时间步长、同名 `.log` 温度/热浴、可解析的 SETTLE 水几何，以及重新生成的 TPR 的拓扑和输入参数。并不能证明所有系综参数都一致；无 SETTLE 记录时需单独核实约束。原始 TPR 需要本机 MDAnalysis 可读。仅支持单一目标温度的无偏恒温 MD。包含偏置、复杂耦合组、特殊索引或位置约束时先人工审核。不会主动修改原始输入。
+2. `--frame` 以 0 为起点。提取**全体系**坐标和盒子，按 `ref-t` 而不是旧 `gen-temp` 为各分支重新生成独立 Maxwell 速度，重新初始化热浴/压浴，分别设置 `gen-seed`、`ld-seed`。保留随机种子和输入哈希。PR 压浴仅在 GROMACS 明确给出单条“速度初始化可能用于平衡”警告时记录并重试；其他警告不放行。XTC 是有损坐标，严谨研究优先保存带精确坐标的原始构型并验证约束及系综初始化。不要把分析快照 PDB 当作模拟输入。
+3. 默认 `--shots 120 --ps 5000 --interval 20 --hold 500`，单位 ps。准备只生成输入，`run` 才启动；不加 `--limit` 时串行完成其余所有分支，默认累计 **600 ns**。不要在未确认资源及盆地定义时运行整批。不同候选帧建独立目录，不混合统计。`--seed` 可复现实验；重用相同种子及初态不是新的独立试验。未完成的分支不会悄悄覆盖。
+4. 默认以全体系最大共面完整笼团簇数为序参量（含空笼、HOP 过滤）。连续观测驻留达到 `--hold` 时，先达到 `--a-max 0` 以下或等于该值记 A，先达到 `--b-min 8` 以上或等于该值记 B。以 `--members .../candidate_members.tsv` 代替 `--frame` 会根据原表取帧并仅统计共享至少 8 个原骨架水氧的团簇，这是不同的材料重叠判据，水交换可能造成假阴性；不建议直接与全体系概率比较。A/B、观察时长及驻留须在独立液相与生长段验证，并排除其他位置的竞争成核。默认值仅为起点。
+5. `outcomes.tsv` 给出各分支首次进入及确认时间；`committor.json` 给出已决分支 B/(A+B)、Clopper–Pearson 精确 95% 区间和所有未决分支取两种极端归属的观测上下界。缺失、未决不计作 A；有未决不判定 near_half。固定样本量全部已决且区间完全落入 [0.40,0.60] 才记 `near_half`，这是等效性筛查约定而非严格证明 p=0.5。切勿反复查看并择机停止后仍按固定样本区间解释。强制做盆地和发射时长敏感性比较后再讨论临界结构。
+
+坐标分析使用轨迹中的位置与时间，需要正确的原子顺序与选择；动力学发射还要求原始生产参数及力场匹配。
+
+
+
 ## v1.0.4 — 修正：笼型并入客体环境状态
 
 v1.0.3 的环境列表只含 LIQ/interface，导致网络里没有 `LIQ -> 笼` 的边。
@@ -40,8 +77,7 @@ v1.0.3 的环境列表只含 LIQ/interface，导致网络里没有 `LIQ -> 笼` 
 - 许可证改为 **LGPL-3.0-or-later**：新增 `LICENSE`（LGPL-3.0 全文）与
   `COPYING`（GPL-3.0 全文，LGPL 通过引用并入），`pyproject.toml` 增加
   `license` 字段与 OSI 分类器，wheel 随包携带两份许可证文本。
-- 引用信息改为 arXiv 预印本：<https://arxiv.org/abs/2609.37036>，中英文 README
-  各附 BibTeX 条目。
+- 当时使用预印本引用；自 1.1.1 起请引用正式出版的 Energy & Fuels 论文。
 
 ## v1.0.0 — 整理与打包（包名 hytopo）
 
@@ -523,12 +559,12 @@ hytopo -top system.tpr -traj traj.xtc -guest "resname CH4" --find-cages --guest-
 
 ```bash
 # 与基准指纹比对（任何结果差异都会 FAILED）
-python -m HyTopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
+python -m hytopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
   -guest "resname CH4" --frames 0,500,1000,1500 \
   --golden benchmarks/golden_aras1.json
 
 # 计时
-python -m HyTopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
+python -m hytopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
   -guest "resname CH4" --frames 0,500,1000,1500 --repeat 2
 ```
 
@@ -581,7 +617,7 @@ hydrate_phase_transitions.dat
 大体系局部图基准：
 
 ```bash
-python -m HyTopo.benchmark_scaling --atoms 1000000 --guests 200
+python -m hytopo.benchmark_scaling --atoms 1000000 --guests 200
 ```
 
 ## 推荐命令

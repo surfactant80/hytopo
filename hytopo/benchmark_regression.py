@@ -11,13 +11,13 @@ Generate a reference fingerprint with the current code::
 
     python -m hytopo.benchmark_regression \
         --top ARAS1.tpr --traj ARAS1.xtc -guest "resname CH4" \
-        --frames 0,500,1000,1500 --write-golden benchmarks/golden_aras1.json
+        --frames 0,500,1000,1500 --write-golden --golden benchmarks/golden_auto.json
 
 Then verify a change against it::
 
     python -m hytopo.benchmark_regression \
         --top ARAS1.tpr --traj ARAS1.xtc -guest "resname CH4" \
-        --frames 0,500,1000,1500 --golden benchmarks/golden_aras1.json
+        --frames 0,500,1000,1500 --golden benchmarks/golden_auto.json
 """
 
 import argparse
@@ -52,6 +52,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-guest", "--guest-selection", default=None)
     parser.add_argument("-oxygen", "--oxygen-selection", default="name OW")
     parser.add_argument("-water", "--water-selection", default="resname SOL")
+    parser.add_argument(
+        "--cage-search",
+        choices=("auto", "water", "guest"),
+        default="auto",
+        help="Auto: closed cages plus guest-only partials. Water: closed only. Guest: legacy beam.",
+    )
     parser.add_argument(
         "--frames",
         default="0,500,1000,1500",
@@ -98,6 +104,7 @@ def make_config(args: argparse.Namespace) -> AnalysisConfig:
         hop=HopParameters(oo_cutoff=args.oo_cutoff),
         cage=CageParameters(
             oo_cutoff=args.cage_oo_cutoff,
+            search=args.cage_search,
             guest_radius=args.guest_radius,
             face_radius=args.face_radius,
             max_local_cycles=args.max_local_cycles,
@@ -163,6 +170,7 @@ def compare(expected: dict, actual: dict) -> list[str]:
     for key in (
         "n_cages",
         "counts",
+        "empty_counts",
         "cages_digest",
         "n_cage_rows",
         "shell_digest",
@@ -186,9 +194,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     config.validate()
 
     frames = parse_frames(args.frames)
-    context = create_context(config)
-
     total_start = time.perf_counter()
+    context = create_context(config)
     context_seconds = time.perf_counter() - total_start
 
     entries = []
@@ -211,6 +218,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         timings.append(best)
         entry = fingerprint_frame(cage_result, hop_result)
+        entry["empty_counts"] = dict(cage_result.empty_counts)
         entry["seconds"] = round(float(best), 4)
         entries.append(entry)
 
@@ -220,6 +228,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "top": os.path.basename(args.top),
         "traj": os.path.basename(args.traj) if args.traj else None,
         "guest_selection": args.guest_selection,
+        "cage_search": args.cage_search,
         "frames": entries,
     }
 
@@ -312,6 +321,7 @@ def run_once(payload: Any, config: AnalysisConfig):
         global_graph=cage_graph,
         candidate_mask=candidate_mask,
         params=config.cage,
+        hop_labels=hop_result.labels if hop_result is not None else None,
         quiet=True,
     )
 

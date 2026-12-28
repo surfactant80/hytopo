@@ -1,5 +1,7 @@
 # HyTopo performance notes
 
+For 1.1.1 see the [English guide](../README.md) or [中文说明](../README.zh-CN.md). Timings below are historical, not guaranteed throughput. Production trajectories are not distributed.
+
 Reference system: `ARAS1.tpr` + `ARAS1.xtc` — 5888 water oxygens, 1024 united-atom
 CH4 guests, 5001 frames, 47.9 x 47.9 x 98.3 Å.
 
@@ -77,12 +79,12 @@ about 150 ms/frame for this system.
 
 ```bash
 # correctness: fails loudly if any fingerprint changes
-python -m HyTopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
+python -m hytopo.benchmark_regression --cage-search guest -top ARAS1.tpr -traj ARAS1.xtc \
   -guest "resname CH4" --frames 0,500,1000,1500 \
   --golden benchmarks/golden_aras1.json
 
 # timing only
-python -m HyTopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
+python -m hytopo.benchmark_regression --cage-search guest -top ARAS1.tpr -traj ARAS1.xtc \
   -guest "resname CH4" --frames 0,500,1000,1500,2000,2500,3500,4500 --repeat 2
 ```
 
@@ -103,3 +105,79 @@ alter the science.
 - Tracking keeps every cage event in memory for the whole trajectory and the
   per-frame text output (`guest_shell.dat`: one row per guest per frame) grows
   to millions of rows on production runs.
+
+## Guest-independent water search (ARAS1, WSL `md`, before face-plane occupancy checks)
+
+From the repository root, run:
+
+```bash
+python -m benchmarks.compare_water -top ARAS1.tpr -traj ARAS1.xtc \
+  -guest 'resname CH4' --frames 0:5001:500 --repeat 3
+```
+
+[Raw timings](water_aras1.txt) are means across 11 frames of the within-frame
+median of three measurements, one process, after warmup. Both modes use the
+same HOP mask, guest selection, 3.6 Å oxygen graph and complete-only setting.
+Each cage timing includes rebuilding that graph, guest environment labels and
+occupancy assignment by the corresponding algorithm. The guest mode still
+constructs local shell rows; water mode does not. With-HOP figures add the
+same measured HOP time (including its 3.5 Å graph) to both modes. This compares
+algorithms in the updated checkout, not different releases or end-to-end I/O.
+
+| Mean ms/frame | Guest | Water | Speedup |
+|---|---:|---:|---:|
+| Cage analysis | 497.835 | 23.606 | 21.09× |
+| Including HOP | 505.149 | 30.920 | 16.34× |
+
+All 5,717 guest-mode complete cage instances matched by type and exact oxygen
+index set. Water mode found 6,235 instances, including 450 unmatched to a guest
+at 4.5 Å. Agreement is not independent ground truth for additional cages. These
+are frame counts, not counts of distinct cages over time. For ideal sII, removing
+all small-cage guests leaves 16 unmatched small cages and 8 occupied large cages;
+removing all guests leaves the same 24 shells. See `hytopo/test_water_cages.py`.
+
+Full 5001-frame counts, six workers: 53.7 s in frame
+processing, 56.6 s wall time with JIT caches warm. This run omits tracking,
+phase assignment, nucleation analysis, per-atom output and graphics. It is not a
+speed estimate for a full report with those features enabled.
+
+```bash
+python -m hytopo -top ARAS1.tpr -traj ARAS1.xtc -guest 'resname CH4' \
+  --find-cages --cage-search water --n-procs 6 --chunksize 2 \
+  --no-tracking --no-phase-analysis --no-nucleation --no-labels \
+  --no-hop-pdb --no-cage-pdb --no-plots --no-report -outdir aras_water
+```
+
+## Hybrid auto search: ARAS1 and GenIce2
+
+`auto` includes partial-shell classification **only for unmatched guest sites**.
+The full run used the six-worker command above with `--cage-search auto`,
+without PDB, tracking, phase analysis, nucleation, per-atom labels or plots.
+Elapsed wall time was 120.3 s. For all 5,001 frames the hybrid table
+matched the previous closed-only table for the number of complete cages and
+vacancies. This compares counts, not molecular identities. The last frame has
+638 complete (50 unmatched) and 271 partial shells. Do not include partial
+shells in the vacancy denominator.
+
+Single-process HOP plus cage computation including partials, warmup excluded,
+best of three per frame averaged over 11 frames: 0.044 s/frame auto versus
+0.453 s/frame guest (~10.2x). [Raw timings](auto_aras1.txt). Guest and auto
+implement different detection rules; this is not a bitwise-equivalent speedup.
+
+```bash
+for m in auto guest; do
+  python -m hytopo.benchmark_regression -top ARAS1.tpr -traj ARAS1.xtc \
+    -guest 'resname CH4' --frames 0:5001:500 --repeat 3 --cage-search "$m"
+done
+python -m benchmarks.genice_matrix new_fixture_directory
+```
+
+[GenIce2 2.2.12.4 results](genice_cases/results.json) include 12 checks on 11
+structures, generated with seed 1000. CP is a custom idealized five-carbon
+probe (no hydrogens). HS1 with one N, four Bu groups and one Br is a synthetic
+substitution control, **not** a fitted experimental TBAB crystal. Its expected
+10 closed cages come from the 14-cage parent minus the four facesets opened
+at the N substitution. The four guest sites are tested with and without the
+selection on identical coordinates. A match checks site association and
+closed/partial counts, not a unique experimental assignment of defect subtypes.
+The Br-O cutoff is for this fixture only. GenIce2 is only needed for regeneration.

@@ -26,6 +26,16 @@ class NucleationParameters:
     write_timeseries: bool = True
     summary_name: str = "nucleation_summary.txt"
     timeseries_name: str = "nucleation_timeseries.dat"
+    nucleus_path: bool = False
+    min_cages: int = 3
+    window_ps: float = 1000.
+    horizon_ps: float = 5000.
+    gap_ps: float = 100.
+    shell_closure: float = 0.45
+    overlap: float = 0.4
+    support: float = 0.7
+    template: str = "auto"
+    template_message: str = ""
 
 
 @dataclass(frozen=True)
@@ -57,12 +67,17 @@ class NucleationResult:
     above_threshold_frames: int
     longest_persistent_run: int
     timeseries: list[dict[str, Any]]
+    path_summary: Optional[dict] = None
 
 
 class NucleationAnalyzer:
     def __init__(self, params: Optional[NucleationParameters] = None) -> None:
         self.params = params if params is not None else NucleationParameters()
         self.points: list[NucleationPoint] = []
+        self.path = None
+        if self.params.nucleus_path:
+            from .embryo import NucleusPath
+            self.path = NucleusPath(self.params)
 
     def update(self, frame_index: int, time: float, nmax_hyd: int) -> None:
         self.points.append(
@@ -468,6 +483,8 @@ def create_nucleation_analyzer(config: Any) -> Optional[NucleationAnalyzer]:
 
     if nucleation_config is not None and not getattr(nucleation_config, "enabled", True):
         return None
+    if isinstance(nucleation_config, NucleationParameters):
+        return NucleationAnalyzer(nucleation_config)
 
     params = NucleationParameters(
         enabled=get_config_value(nucleation_config, "enabled", True),

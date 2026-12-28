@@ -3,5 +3,5 @@ include README.zh-CN.md
 include pyproject.toml
 include hytopo/UPDATES.md
 recursive-include hytopo/ideal_crystal *.pdb *.json
-recursive-include benchmarks *.md *.json
+include CITATION.cff CHANGELOG.md CHANGELOG.zh-CN.md
 global-exclude __pycache__ *.py[cod]

@@ -30,7 +30,7 @@ class NetworkControlPanel:
     # Layout.
     # Recommended: "pathway"
     # Alternative : "spring"
-    layout_type = "pathway"
+    layout_type = "matrix"
 
     # Edge label mode:
     # "count": transition count
@@ -118,7 +118,7 @@ class TransitionNetwork:
         #: network never invents a 'liquid' state that HOP did not assign
         self.births: defaultdict[str, int] = defaultdict(int)
         self.deaths: defaultdict[str, int] = defaultdict(int)
-        self.total_time_ns = 1.0
+        self.total_time_ns = math.nan
 
         self.standard_crystal_types = {
             "5^12",
@@ -210,6 +210,10 @@ class TransitionNetwork:
             all_times.append(float(track.start_time))
             all_times.append(float(track.end_time))
 
+        self.total_time_ns = math.nan
+        # Include leading/trailing frames with no detected cages.
+        if getattr(tracker, "first_sample_ps", None) is not None:
+            all_times = [tracker.first_sample_ps, tracker.last_sample_ps]
         if len(all_times) >= 2:
             total_time_ps = max(all_times) - min(all_times)
             if total_time_ps > 0.0:
@@ -280,11 +284,15 @@ class TransitionNetwork:
         self.transitions.clear()
         self.state_counts.clear()
 
+        self.total_time_ns = math.nan
         inferred_times_ns = []
 
         with open(edges_file, "r", encoding="utf-8") as handle:
             for line_number, line in enumerate(handle, start=1):
                 line = line.strip()
+                if line.startswith("# elapsed_ns "):
+                    self.total_time_ns = float(line.split()[-1])
+                    continue
 
                 if not line or line.startswith("#"):
                     continue
@@ -315,8 +323,10 @@ class TransitionNetwork:
                     if rate > 0.0:
                         inferred_times_ns.append(count / rate)
 
-        if inferred_times_ns:
-            self.total_time_ns = sum(inferred_times_ns) / len(inferred_times_ns)
+        if not math.isfinite(self.total_time_ns) and inferred_times_ns:
+            self.total_time_ns = sorted(inferred_times_ns)[len(inferred_times_ns)//2]
+        if self.total_time_ns <= 0:
+            self.total_time_ns = math.nan
 
         if nodes_file is not None and os.path.exists(nodes_file):
             with open(nodes_file, "r", encoding="utf-8") as handle:
@@ -358,8 +368,10 @@ class TransitionNetwork:
         edges_path = categorised_path(self.outdir, NetworkControlPanel.edges_table_name, TRACKING)
         nodes_path = categorised_path(self.outdir, NetworkControlPanel.nodes_table_name, TRACKING)
 
+        os.makedirs(os.path.dirname(edges_path), exist_ok=True)
         with open(edges_path, "w", encoding="utf-8") as handle:
             handle.write("# from_type to_type count rate_per_ns\n")
+            handle.write(f"# elapsed_ns {self.total_time_ns:.15g}\n")
 
             for (from_type, to_type), weight in sorted(
                 self.transitions.items(),
@@ -1383,6 +1395,13 @@ class TransitionNetwork:
     def plot(self, filename: str = NetworkControlPanel.output_figure_name) -> None:
         if not self.transitions:
             return
+        if NetworkControlPanel.layout_type == "matrix":
+            from .figures import transitions
+            from .pathway_plot import draw
+            draw(self.transitions, self.total_time_ns,
+                 categorised_path(self.outdir, "cage_transition_pathways.png", PLOTS),
+                 "tracked states")
+            return transitions(self.transitions,categorised_path(self.outdir,filename,PLOTS))
 
         try:
             import matplotlib as mpl
@@ -1493,7 +1512,7 @@ class TransitionNetwork:
         print(f"                   Edges : {len(graph.edges())}\n")
 
 
-def generate_network_from_tracker(tracker: Any, outdir: str) -> None:
+def generate_network_from_tracker(tracker: Any, outdir: str, plot: bool = True) -> None:
     """
     Runner entry point from CageTracker.
     """
@@ -1501,7 +1520,8 @@ def generate_network_from_tracker(tracker: Any, outdir: str) -> None:
     network = TransitionNetwork(outdir)
     network.build_from_tracker(tracker)
     network.write_tables()
-    network.plot()
+    if plot:
+        network.plot()
 
 
 def generate_network_from_tables(

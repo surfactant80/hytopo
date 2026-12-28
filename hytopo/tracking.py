@@ -46,6 +46,7 @@ class CageEvent:
     radius_std: float = -1.0
     sphericity: float = -1.0
     anisotropy: float = -1.0
+    n_bromide: int = 0
     _water_key: frozenset = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -53,6 +54,10 @@ class CageEvent:
         # there dominated a full-core run.
         if self._water_key is None:
             object.__setattr__(self, "_water_key", frozenset(self.water_ids))
+
+    @property
+    def n_waters(self):
+        return len(self.water_ids) - self.n_bromide
 
     @property
     def water_key(self) -> frozenset[int]:
@@ -95,8 +100,11 @@ class CageTrack:
     active: bool = True
     end_reason: str = "active"
     last_water_key: frozenset = field(default_factory=frozenset)
+    sample_span: int = 1
 
     def update(self, event: CageEvent, transition: Optional[CageTransition]) -> None:
+        if self.guest_id < 0 or event.guest_id < 0:
+            self.guest_id = event.guest_id
         self.end_frame = event.frame_index
         self.end_time = event.time
         self.last_frame = event.frame_index
@@ -105,6 +113,7 @@ class CageTrack:
         self.last_water_ids = event.water_ids
         self.last_water_key = event.water_key
         self.last_score = event.score
+        self.sample_span += 1 + self.n_missing
         self.n_observed += 1
         self.n_missing = 0
         self.type_counts[event.cage_type] += 1
@@ -127,7 +136,7 @@ class CageTrack:
 
     @property
     def lifetime_frames(self) -> int:
-        return self.end_frame - self.start_frame + 1
+        return self.sample_span
 
     @property
     def lifetime_time(self) -> float:
@@ -165,6 +174,8 @@ class CageTracker:
         #: state changes that feed the transition network
         self.guest_state: dict[int, str] = {}
         self.guest_history: dict[int, list[str]] = {}
+        self.first_sample_ps = self.last_sample_ps = None
+        self.sample_number = -1
         self.environment_transitions: list[tuple[int, int, str, str]] = []
         self._guest_last_end: dict[int, tuple[int, float, str]] = {}
 
@@ -181,8 +192,9 @@ class CageTracker:
         # a detected cage is itself a state: the guest environment is only
         # used when no cage was found around that guest
         cage_by_guest = {
-            int(cage.guest_id): cage.cage_type
+            int(site): cage.cage_type
             for cage in (getattr(cages, "cages", None) or [])
+            for site in (getattr(cage, "occupant_ids", None) or (cage.guest_id,)) if site >= 0
         }
 
         for guest_id, state in enumerate(environments):
@@ -226,6 +238,10 @@ class CageTracker:
         oxygen_positions: Optional[np.ndarray] = None,
         box: Optional[np.ndarray] = None,
     ) -> list[CageEvent]:
+        self.sample_number += 1
+        if self.first_sample_ps is None:
+            self.first_sample_ps = float(time)
+        self.last_sample_ps = float(time)
         self._track_environments(frame_index, cages)
         records = flatten_cage_records(cages)
 
@@ -322,13 +338,13 @@ class CageTracker:
             occupancy.append(
                 f"{event.frame_index}\t{event.time:.3f}\t{event.guest_id}\t"
                 f"{event.cage_type}\t{event.occupancy}\t{event.occupancy_count}\t"
-                f"{len(event.water_ids)}\t{event.score:.3f}\t{event.status}\n"
+                f"{event.n_waters}\t{event.score:.3f}\t{event.status}\n"
             )
 
             if event.radius_mean >= 0.0:
                 quality.append(
                     f"{event.frame_index}\t{event.time:.3f}\t{event.guest_id}\t"
-                    f"{event.cage_type}\t{len(event.water_ids)}\t"
+                    f"{event.cage_type}\t{event.n_waters}\t"
                     f"{event.radius_mean:.4f}\t{event.radius_std:.4f}\t"
                     f"{event.sphericity:.4f}\t{event.anisotropy:.4f}\n"
                 )
@@ -484,7 +500,7 @@ class CageTracker:
                     "cage_type": event.cage_type,
                     "occupancy": event.occupancy,
                     "occupancy_count": event.occupancy_count,
-                    "n_waters": len(event.water_ids),
+                    "n_waters": event.n_waters,
                     "score": event.score,
                     "status": event.status,
                 }
@@ -519,7 +535,8 @@ class CageTracker:
         return candidates
 
     def _index_track(self, track: CageTrack) -> None:
-        self._guest_index.setdefault(track.guest_id, set()).add(track.track_id)
+        if track.guest_id >= 0:
+            self._guest_index.setdefault(track.guest_id, set()).add(track.track_id)
 
         for node in track.last_water_key:
             self._water_index.setdefault(node, set()).add(track.track_id)
@@ -546,7 +563,7 @@ class CageTracker:
         previous = self._guest_last_end.pop(event.guest_id, None)
 
         if previous is not None:
-            gap = event.frame_index - previous[0]
+            gap = self.sample_number - previous[0]
 
             if 0 <= gap <= self.params.recapture_window and event.guest_id >= 0:
                 self.guest_events.append(
@@ -600,7 +617,7 @@ class CageTracker:
             if not track.active:
                 continue
 
-            if event.frame_index - track.last_frame > self.params.gap_tolerance + 1:
+            if track.n_missing > self.params.gap_tolerance:
                 continue
 
             score = track_match_score(event, track)
@@ -612,7 +629,7 @@ class CageTracker:
         if best_track is None:
             return None
 
-        if best_track.guest_id == event.guest_id and best_score >= self.params.min_same_guest_overlap:
+        if event.guest_id >= 0 and best_track.guest_id == event.guest_id and best_score >= self.params.min_same_guest_overlap:
             return best_track
 
         if best_score >= self.params.min_water_overlap:
@@ -651,16 +668,12 @@ class CageTracker:
                             "event": "escape",
                             "cage_type": track.last_type,
                             "previous_type": track.last_type,
-                            "gap_frames": max(
-                                0,
-                                (frame_index if frame_index >= 0 else track.end_frame)
-                                - track.end_frame,
-                            ),
+                            "gap_frames": track.n_missing,
                             "lifetime": float(track.lifetime_time),
                         }
                     )
                     self._guest_last_end[track.guest_id] = (
-                        track.end_frame,
+                        self.sample_number - track.n_missing,
                         track.end_time,
                         track.last_type,
                     )
@@ -712,6 +725,43 @@ def cage_quality(
     return radius_mean, radius_std, float(sphericity), float(anisotropy)
 
 
+def _batch_quality(records, positions, box):
+    """Same per-shell reductions and 3x3 eigensolves, grouped by vertex count."""
+    if positions is None or len(records) < 8:
+        return {}
+    groups = defaultdict(list)
+    for i, record in enumerate(records):
+        ids = getattr(record, "nodes", ())
+        if len(ids) >= 4 and getattr(record, "center", None) is not None:
+            groups[len(ids)].append(i)
+    out = {}
+    for n, idx in groups.items():
+        ids = np.asarray([records[i].nodes for i in idx], dtype=np.int64)
+        if ids.min() < 0 or ids.max() >= len(positions):
+            continue
+        delta = (
+            positions[ids]
+            - np.asarray([records[i].center for i in idx], dtype=np.float64)[:, None, :]
+        )
+        if box is not None:
+            delta = minimum_image_deltas(delta.reshape(-1, 3), box).reshape(-1, n, 3)
+        radius = np.linalg.norm(delta, axis=2)
+        mean = radius.mean(axis=1)
+        std = radius.std(axis=1)
+        eigen = np.linalg.eigvalsh(delta.transpose(0, 2, 1) @ delta / float(n))
+        shape = 1.0 - np.divide(std, mean, out=np.ones_like(mean), where=mean > 0.0)
+        ratio = np.divide(
+            eigen[:, 2] - eigen[:, 0],
+            eigen[:, 2],
+            out=np.zeros_like(mean),
+            where=eigen[:, 2] > 0.0,
+        )
+        out.update(
+            zip(idx, zip(mean.tolist(), std.tolist(), shape.tolist(), ratio.tolist()))
+        )
+    return out
+
+
 def build_cage_events(
     frame_index: int,
     time: float,
@@ -723,27 +773,63 @@ def build_cage_events(
 ) -> list[CageEvent]:
     events = []
 
-    for raw_index, record in enumerate(records):
-        guest_id = int(get_first_attr(record, ("guest_id", "guest_index", "guest", "center_guest"), -1))
-        cage_type = str(get_first_attr(record, ("cage_type", "type", "name", "label"), "other"))
-        water_ids = canonical_water_ids(get_first_attr(record, ("water_ids", "waters", "oxygen_ids", "nodes"), ()))
-        score = float(get_first_attr(record, ("score", "quality", "confidence"), 0.0))
-        status = str(get_first_attr(record, ("status", "state"), "complete"))
+    from .cage import Cage
 
-        center = get_event_center(record, water_ids, oxygen_positions, params)
-        occupancy_count = estimate_occupancy_count(
-            center,
-            guest_positions,
-            params.occupancy_radius,
-            box=box,
-        )
+    records = list(records)
+    batch = _batch_quality(records, oxygen_positions, box)
+    for raw_index, record in enumerate(records):
+        if type(record) is Cage:
+            # Native cages already store canonical, sorted vertices and a centre.
+            guest_id, cage_type, water_ids = (
+                record.guest_id,
+                record.cage_type,
+                record.nodes,
+            )
+            score, status, center, occupants = (
+                0.0,
+                record.status,
+                record.center,
+                record.occupant_ids,
+            )
+        else:
+            guest_id = int(
+                get_first_attr(
+                    record, ("guest_id", "guest_index", "guest", "center_guest"), -1
+                )
+            )
+            cage_type = str(
+                get_first_attr(record, ("cage_type", "type", "name", "label"), "other")
+            )
+            water_ids = canonical_water_ids(
+                get_first_attr(
+                    record, ("water_ids", "waters", "oxygen_ids", "nodes"), ()
+                )
+            )
+            score = float(
+                get_first_attr(record, ("score", "quality", "confidence"), 0.0)
+            )
+            status = str(get_first_attr(record, ("status", "state"), "complete"))
+
+            center = get_event_center(record, water_ids, oxygen_positions, params)
+            occupants = get_first_attr(record, ("occupant_ids",), None)
+        if occupants is not None:
+            occupancy_count = len(occupants)
+        else:
+            occupancy_count = estimate_occupancy_count(
+                center,
+                guest_positions,
+                params.occupancy_radius,
+                box=box,
+            )
         occupancy = classify_occupancy(occupancy_count)
 
         if guest_id >= 0 and occupancy_count < 0:
             occupancy_count = 1
             occupancy = "single"
 
-        radius_mean, radius_std, sphericity, anisotropy = cage_quality(
+        radius_mean, radius_std, sphericity, anisotropy = batch.get(
+            raw_index
+        ) or cage_quality(
             water_ids,
             center,
             oxygen_positions,
@@ -757,6 +843,7 @@ def build_cage_events(
                 guest_id=guest_id,
                 cage_type=cage_type,
                 water_ids=water_ids,
+                n_bromide=int(get_first_attr(record, ("n_bromide",), 0)),
                 score=score,
                 center=center,
                 occupancy_count=occupancy_count,
@@ -820,7 +907,7 @@ def track_match_score(event: CageEvent, track: CageTrack) -> float:
     water_overlap = jaccard(event.water_key, frozenset(track.last_water_ids))
     same_guest_bonus = 0.35 if event.guest_id == track.guest_id and event.guest_id >= 0 else 0.0
     same_type_bonus = 0.15 if event.cage_type == track.last_type else 0.0
-    gap_penalty = max(0, event.frame_index - track.last_frame - 1) * 0.05
+    gap_penalty = track.n_missing * 0.05
 
     return water_overlap + same_guest_bonus + same_type_bonus - gap_penalty
 
@@ -1054,7 +1141,7 @@ def write_lifetime_table(path: str, rows: list[dict[str, Any]]) -> None:
     )
 
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write("# per-track cage lifetime summary\n")
+        handle.write("# lifetime_time = observed track span (ps), not a physical lifetime; gaps allowed\n")
         handle.write("\t".join(columns) + "\n")
 
         for row in rows:
@@ -1121,7 +1208,7 @@ def write_cage_quality_table(path: str, events: list[CageEvent]) -> None:
 
             handle.write(
                 f"{event.frame_index}\t{event.time:.3f}\t{event.guest_id}\t"
-                f"{event.cage_type}\t{len(event.water_ids)}\t"
+                f"{event.cage_type}\t{event.n_waters}\t"
                 f"{event.radius_mean:.4f}\t{event.radius_std:.4f}\t"
                 f"{event.sphericity:.4f}\t{event.anisotropy:.4f}\n"
             )

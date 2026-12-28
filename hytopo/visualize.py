@@ -290,7 +290,7 @@ def plot_outputs(config: AnalysisConfig) -> VisualizationFiles:
 
     if config.find_cages and os.path.exists(config.output.cage_stat_path):
         cage_png = categorised_path(config.output.outdir, "cage_counts.png")
-        plot_cage_counts(config.output.cage_stat_path, cage_png)
+        plot_cage_counts(config.output.cage_stat_path, cage_png, config.output.timeseries_path)
 
     return VisualizationFiles(
         hop_vmd=None,
@@ -303,74 +303,21 @@ def plot_outputs(config: AnalysisConfig) -> VisualizationFiles:
 
 
 def plot_timeseries(timeseries_path: str, output_png: str) -> None:
-    import matplotlib.pyplot as plt
-
-    names, data = load_table(timeseries_path)
-    if data.size == 0:
-        return
-
-    time = get_column(names, data, "Time(ps)", fallback_index=0)
-
-    fig, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
-
-    for col in ("H_total", "H_crys", "H_pre", "Hyd_order", "Ice", "O_total"):
-        if col in names:
-            axes[0].plot(time, get_column(names, data, col), label=col)
-
-    axes[0].set_ylabel("Order parameter")
-    axes[0].legend(frameon=False, ncol=3)
-    axes[0].grid(alpha=0.25)
-
-    for col in ("Delta", "Nmax_hyd", "Nmax_ice"):
-        if col in names:
-            axes[1].plot(time, get_column(names, data, col), label=col)
-
-    axes[1].set_xlabel("Time (ps)")
-    axes[1].set_ylabel("Cluster / difference")
-    axes[1].legend(frameon=False, ncol=3)
-    axes[1].grid(alpha=0.25)
-
-    fig.tight_layout()
-    fig.savefig(output_png, dpi=200)
-    plt.close(fig)
+    from .figures import timeseries
+    names,data=load_table(timeseries_path)
+    if data.size:timeseries(names,data,output_png)
 
 
-def plot_cage_counts(cage_stat_path: str, output_png: str) -> None:
-    import matplotlib.pyplot as plt
-
-    names, data = load_table(cage_stat_path)
-    if data.size == 0:
-        return
-
-    frame = get_column(names, data, "frame", fallback_index=0)
-
-    fig, ax = plt.subplots(figsize=(11, 5))
-
-    plotted = 0
-    for cage_type in CAGE_TYPES:
-        if cage_type not in names:
-            continue
-
-        values = get_column(names, data, cage_type)
-        if np.max(values) <= 0:
-            continue
-
-        ax.plot(frame, values, label=cage_type)
-        plotted += 1
-
-    if "total" in names:
-        ax.plot(frame, get_column(names, data, "total"), color="black", linewidth=2.0, label="total")
-
-    ax.set_xlabel("Frame")
-    ax.set_ylabel("Cage count")
-    ax.grid(alpha=0.25)
-
-    if plotted > 0:
-        ax.legend(frameon=False, ncol=4, fontsize=8)
-
-    fig.tight_layout()
-    fig.savefig(output_png, dpi=200)
-    plt.close(fig)
+def plot_cage_counts(cage_stat_path: str, output_png: str, time_path=None) -> None:
+    from .figures import cages
+    names,data=load_table(cage_stat_path)
+    if not data.size:return
+    times=None
+    if time_path:
+        header,series=load_table(time_path)
+        if 'Time(ps)' in header and np.array_equal(series[:,0],data[:,0]):
+            times=series[:,header.index('Time(ps)')]
+    cages(names,data,output_png,times)
 
 
 def load_table(path: str) -> tuple[list[str], np.ndarray]:

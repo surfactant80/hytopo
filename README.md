@@ -1,9 +1,31 @@
-# hytopo
+# HyTopo 1.1.1
+
+[中文说明](README.zh-CN.md) · [Release](https://github.com/surfactant80/hytopo/releases/tag/v1.1.1) · [Changes](CHANGELOG.md) · [Energy & Fuels](https://pubs.acs.org/enfuem/article/doi/10.1021/acs.energyfuels.6c04935/5498801/HyTopo-A-High-Performance-Hierarchical-Algorithm)
+
+### First run
+
+```bash
+python -m pip install https://github.com/surfactant80/hytopo/releases/download/v1.1.1/hytopo-1.1.1-py3-none-any.whl
+hytopo --version
+hytopo npt --stop 5001
+```
+
+This reads your `npt.tpr` and `npt.xtc`, frames 0–5000 if available. Omit `--stop` to read all frames. Open `npt_analysis/report.html`. No MD is launched. In a source checkout try `python -m hytopo benchmarks/genice_cases/sII_thf.gro --serial` (16 empty small cages, eight THF-filled large cages). A single frame cannot give transition frequencies.
+
+| Goal | Command |
+|---|---|
+| Compact automatic analysis | `hytopo npt` |
+| Known seeded growth or dissociation | `hytopo npt --template present` |
+| Full tracking, lifetimes, phase and local pathways | `hytopo npt --nucleus-path --no-hop-pdb --no-cage-pdb --no-labels` |
+| Legacy beam search | `hytopo -top npt.tpr -traj npt.xtc -guest "resname CH4" --find-cages --cage-search guest` |
+| Water classification only | `hytopo -top npt.tpr -traj npt.xtc --no-nucleation` |
+
+The shortcut recognizes SOL/HOH/WAT/TIP3/TIP4/TIP4P with OW/O/OH2 and CH4/Me/CO2/THF/CP/CYC5/C5H10. Check the printed selections; specify unusual guests explicitly. Structural analysis requires coordinates, a periodic cell and correct atom mapping. A neighbouring MDP mismatch is a warning, not a ban on coordinate analysis. Shooting requires matching production files.
 
 **hytopo** analyses the structure and evolution of gas hydrates in molecular
 dynamics trajectories. It classifies every water molecule by local order
-(HOP), recognises the hydrate cages around guest molecules (standard, distorted
-and defective), tracks those cages through time, assigns the hydrate phase from
+(HOP), finds closed cages including vacancies in the water network or detects
+guest-centred complete and defective cages, tracks them over time, assigns phase from
 the spatial association of cage centres, detects nucleation, and writes a
 one-page summary report.
 
@@ -13,10 +35,9 @@ The name is the package and the command:
 hytopo -top system.tpr -traj traj.xtc -guest "resname CH4" --find-cages
 ```
 
-Chinese documentation: [README.zh-CN.md](README.zh-CN.md)
 
-Trajectory support comes entirely from MDAnalysis: **every format it can read
-works, there is no whitelist**. Point `-top` and `-traj` at the files — GROMACS
+
+MDAnalysis handles topology-based input. A usable periodic cell, consistent atom order and correct selections are required. Point `-top` and `-traj` at the files — GROMACS
 (`.tpr`/`.xtc`/`.trr`), Amber, NAMD/CHARMM (DCD), LAMMPS, `.gro`, `.pdb`,
 `.dcd`, `.trj`, … all go through the same MDAnalysis readers. Periodic extended
 XYZ (`.xyz`, `.extxyz`, `.etxyz`) is handled by hytopo's own lightweight reader
@@ -66,8 +87,40 @@ VMD/PyMOL.
 
 ### 2. Cage recognition
 
-Hydrate cages are detected around each guest from the local water-oxygen
-network:
+The default `--cage-search auto` first finds complete cages including vacancies
+from the framework. Only unmatched guest sites can seed partial shells. These
+are neighbourhood classifications, not proof of enclosure. Without a guest
+selection only closed cages are reported. `water` or `auto --standard-cages-only`
+skips partial search. Use `guest` for the original beam algorithm.
+
+```bash
+python -m hytopo -top benchmarks/genice_cases/sII_three_species.gro \
+  -oxygen "name O" -guest "resname THF CH4 CO2" --find-cages -outdir mixed
+python -m hytopo -top benchmarks/genice_cases/HS1_tba.gro -oxygen "name O" \
+  --framework-br "name Br" --br-o-cutoff 3.6 \
+  --guest-site "resname G0 and name C2 C3 C4" --find-cages --no-phase-analysis -outdir hs1
+```
+
+Closed surfaces require trivalent vertices, two faces per edge, connectivity,
+Euler characteristic 2 and a supported face signature. `auto` keeps degree-two
+rim nodes for open shells. After the radius prefilter (`--occupancy-radius`,
+4.5 Å), a guest site must lie on the centroid side of all face planes (convex
+approximation). The nearest qualifying cage wins. Multiple sites can occupy one
+cage. `guest_id=-1` means unmatched, not physical vacancy if the selection is
+incomplete. In auto `cage_stat.dat`, `total=complete_total+partial_total`;
+`empty_total` and `empty_5^12` etc. are subsets of complete cages only.
+
+Experimental semiclathrate support: repeat `--guest-site` instead of `-guest`
+for disjoint selectors, each split by residue. Use one per arm for a single
+TBA residue; the HS1 fixture already has separate G0 residues. `guest_sites.tsv`
+maps site IDs to residues. Counts and tracking are per **site**, not per ion.
+Framework Br connects only to water O. Calibrate the Br–O cutoff for your
+system. HOP stays water-only and does not filter ionic graphs. These options
+require residue topology. There is no TBAB phase classifier. Recreate the
+[GenIce2 controls](benchmarks/genice_cases/results.json) with
+`python -m benchmarks.genice_matrix NEW_DIRECTORY`.
+
+In legacy `guest` mode:
 
 * chordless rings of 4–6 oxygens are perceived once per frame (Numba DFS), with
   a planarity gate on each ring;
@@ -129,35 +182,52 @@ The old composition-only decision remains available with `--no-ideal-reference`.
 
 ### 6. Nucleation
 
-Nucleation is detected from the largest hydrate-like cluster `Nmax_hyd`
-(persistent threshold, adaptive baseline, or a commitment criterion with growth)
-and written to a summary plus a per-frame status table.
+For local embryo tracking use `--nucleus-path` (implies `--find-cages`) or `--nucleus-only` (also disables full guest/atom dumps, phase and conventional lifetime tracking). Requires HOP and `auto` or `water`. Use equally spaced frames with increasing times.
 
-### 7. Pathway network
+```bash
+python -m hytopo -top ../nucleation/npt.tpr -traj ../nucleation/npt.xtc \
+  -guest 'resname CH4' --nucleus-only --stop 5001 --n-procs 6 -outdir npt_path
+```
 
-Cage transitions are aggregated into a directed weighted network with a
-publication-style pathway figure, a side ranking of the strongest transitions,
-and machine-readable node/edge tables.
+The legacy rounded `Nmax_hyd` measures a probability-weighted global component. Local analysis instead links closed cages and connected guest shells (≥6 faces, closure ≥0.45) on opposite sides of a common face. A lineage needs ≥8 shared waters and ≥40% overlap relative to the smaller set, allowing 100 ps missing. Periodic winding invalidates the finite-cluster centroid. Growth is screened retrospectively over 5 ns: ≥3 sites including ≥1 closed in the initial 1 ns; ≥5 sites including ≥2 closed in the last 1 ns; ≥70% sample support within each window and ≥70% presence overall, with median size increasing by ≥2. Separately check recurrence of identical closed frameworks, not continuous lifetimes. Use `--help` for adjustable `--nucleus-*` parameters.
 
-The left-most column is the **guest environment**, not a HOP water label. For
-every guest the HOP labels of its first hydration shell (the water oxygens
-within `--guest-radius`) are counted: `LIQ` when the majority is liquid-like,
-`interface` when the shell is ordered (precursor or crystal-like) but no cage is
-detected. The state is smoothed over `ENVIRONMENT_WINDOW = 3` frames, so
-single-frame label flicker does not create edges. A detected cage is itself a
-state, so `LIQ → incipient → … → crystal` and `crystal → LIQ` are genuine
-environment changes of the same guest; tracks are linked between frames by the
-Jaccard overlap of their water sets (`--tracking-water-overlap`), guest identity
-and type continuity, with `--tracking-gap` frames of tolerance for missed
-detections. A track that starts or ends is also counted as an **appearance** or
-a **disappearance** in `03_tracking/cage_network_events.dat`. The bookkeeping
-`Unmatched` node is only used when HOP is unavailable (`--skip-hop`).
+The `05_nucleation` tables include component IDs, split/merge links, membership overlaps, guest histories, threshold sensitivity and snapshots (Å, ps, zero-based frames and site IDs, one-based atom indices). These are local growth candidates, not a thermodynamic critical size or committor measurement.
 
-### 8. One-page report and categorised outputs
+### Template screening and committor analysis
 
-Every run can write a self-contained `report.html` (English, plots embedded) and
-a `README.txt` manifest. All tables are tab separated with `#` comment lines and
-one header line, grouped into numbered directories.
+`--template auto` checks the first up to three source frames, even if `--start` is later. Each must contain ≥8 connected complete cages in the largest domain and retain ≥50% of the first domain’s water. The result is evidence of pre-existing hydrate, not proof of how it formed. Override with `present` or `absent`.
+
+Use a compatible production TPR, XTC, MDP and a matching TOP/ITP set, one common target temperature, and GROMACS on PATH. `check` compares the time step, thermostat and temperature with the optional log and water geometry where supported. `prepare` extracts the full configuration (never the display PDB), assigns independent velocity and stochastic seeds, and validates the generated topology. Choose calibrated basins before launching.
+
+```bash
+hytopo committor check npt
+hytopo committor prepare npt --frame 2198
+hytopo committor run shots_npt_2198 --limit 2
+hytopo committor score shots_npt_2198
+```
+
+Only `run` starts MD. Without `--limit` it runs all pending shots (default `--shots 120 --ps 5000`, 600 ns in total). `--interval 20 --hold 500` sets output and residence in ps. First sustained arrival at ≤`--a-max 0` or ≥`--b-min 8` closed cages in the largest connected domain defines A/B. `--members` instead of `--frame` infers the frame and requires overlap of at least eight original water oxygens. This measures a different, material-specific probability. `committor.json` reports B/(A+B) for decided runs and exact binomial 95% limits. Undecided shots are not failures. `near_half` requires all trials decided and the interval inside [0.40, 0.60]. This is a fixed-sample screening convention, not proof of a critical nucleus. Never pool configurations or reuse identical seeds.
+
+### 7. Directed cage-state pathways
+
+`08_plots/cage_transition_pathways.{pdf,svg,png}` combines a chord diagram and a mirrored frequency plot. The ribbon starts in its source colour and points to the destination. Ribbon width encodes counts. The graph displays up to ten state pairs ranked by combined traffic within nine nodes. A → B and B → A are distinct, with A → B the more frequent direction within each pair. Neither colour is a universal growth label. All observed transitions remain in the tables.
+
+Frequency = event count divided by **the entire analysed time span** in ns, including initial and final periods without cages. It is not a rate constant or a conditional probability. With no positive duration only counts are meaningful. Compare equivalent selections and output intervals.
+
+- Compact: `02_cages/site_transition_frequency.tsv` compares successive raw assignments for each guest site, including closed → closed switches. `Unassigned` is not a liquid label. `site_flux.tsv` and `site_transitions.tsv` group changes. The `site_pathways` plot shows entries and exits.
+- Full tracking: `03_tracking/cage_transition_network_edges.dat` combines changes in tracked cages with guest environment changes smoothed over three observations. Appearance/disappearance is bookkeeping, not a physical liquid state. The matrix `cage_transition_network` shows log₁₀(1 + count). The raw site table is separate and may give different counts.
+
+No changes means no arrow diagram. Replot a saved tracking network with `from hytopo.network import generate_network_from_tables` followed by `generate_network_from_tables("run/03_tracking", outdir="run")`.
+
+### 8. Reports and sampling-aware lifetimes
+
+Read `report.html` (embedded figures), `final_summary.txt` (English) or `summary_zh.md` (Chinese). PDF/SVG retain editable text, PNG is 400 dpi. Use a fresh output folder for each analysis.
+
+`03_tracking/cage_lifetime.dat` is a **track span**, including tolerated misses and changes of type. `closed_cage_runs.tsv` instead requires the same closed type and exact framework membership on consecutive analysed samples; a missing detection or water exchange splits the run. Guest replacement alone does not. Empty cages are included. For one uninterrupted episode and perfect classification, first and last detections at tᵢ and tⱼ give lower and upper bounds tⱼ − tᵢ and tⱼ₊₁ − tᵢ₋₁. Boundary runs lack a finite upper bound. One detection between two absences at 100 ps spacing means 0–200 ps, not a measured zero. Hidden breaks and undetected short events are not recoverable from those coordinates.
+
+`cage_persistence.tsv` uses each observed closed cage as a time origin, excluding origins without follow-up. `continuous` requires closure at every sample; `intermittent` only at the endpoints. Their difference is the fraction that disappeared and returned. `miss_fraction` is the fraction of currently known runs missed under thinning by s, averaged over all s offsets. Each m-sample run contributes max(0, 1 − m/s). It is not the missing fraction at the original resolution. On a regular grid `exponential_scale_ps = −lag / ln(continuous)` is a diagnostic conditional on a single exponential, not a corrected lifetime. Do not combine inconsistent lag estimates.
+
+Example: `hytopo npt --lifetime-target-ps 5 --md-step-ps 0.002` suggests spacing ≤0.5 ps and writes `sampling_override.mdp` with `nstxout-compressed = 250`. The step must be verified independently. This is an output-only snippet, not a complete MDP. Start with stride 1. If stored frames remain too sparse, collect high-cadence segments from valid checkpoints, then compare persistence curves on finer and coarser grids. The ten-sample target is a heuristic, not a guarantee.
 
 ### 9. Engineering
 
@@ -177,7 +247,7 @@ one header line, grouped into numbered directories.
 ### From source (recommended)
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/surfactant80/hytopo.git
 cd hytopo
 pip install .
 ```
@@ -191,7 +261,7 @@ pip install -e ".[dev]"
 ### From a wheel
 
 ```bash
-pip install hytopo-1.0.4-py3-none-any.whl
+pip install hytopo-1.1.1-py3-none-any.whl
 ```
 
 ### With conda
@@ -276,7 +346,7 @@ After the run, open `hydrate_analysis/report.html`.
 
 | option | meaning | default |
 |---|---|---|
-| `-top`, `--top` | topology / structure file (required) | – |
+| `-top`, `--top` | topology / structure (unless using a prefix) | – |
 | `-traj`, `--traj` | trajectory file | topology only |
 | `-water`, `--water-selection` | water molecules | `resname SOL` |
 | `-oxygen`, `--oxygen-selection` | water oxygens | `name OW` |
@@ -353,9 +423,13 @@ hydrate_analysis/
   report.html                     one-page English summary (self-contained)
   README.txt                      manifest of every file
   final_summary.txt               plain-text summary
+  summary_zh.md
   01_timeseries/hydrate_timeseries.dat
   02_cages/cage_stat.dat
   02_cages/guest_shell.dat
+  02_cages/site_flux.tsv, site_transitions.tsv, site_transition_frequency.tsv
+  02_cages/guest_sites.tsv
+  03_tracking/closed_cage_runs.tsv, lifetime_sampling.json, cage_persistence.tsv
   02_cages/cage_center_distances.dat
   03_tracking/cage_lifetime.dat
   03_tracking/cage_transitions.dat
@@ -368,21 +442,20 @@ hydrate_analysis/
   04_phase/hydrate_phase_timeseries.dat
   04_phase/hydrate_phase_transitions.dat
   04_phase/phase_domains.dat
+  05_nucleation/template_check.json, nucleus_site.json
+  05_nucleation/growth_candidates.tsv, candidate_path.tsv, sensitivity.tsv
+  05_nucleation/candidate.pdb, candidate.ndx, candidate_members.tsv
   05_nucleation/nucleation_summary.txt
   05_nucleation/nucleation_timeseries.dat
   06_labels/hydrate_labels.dat
   06_labels/hydrate_labels.pdb
   07_cages_pdb/cages_frame_*.pdb
-  08_plots/*.png
+  08_plots/cage_transition_pathways.{pdf,svg,png}
+  08_plots/*.{pdf,svg,png}
   09_views/view_*.vmd, view_*.pml
 ```
 
-Format conventions:
-
-* every table is **tab separated**;
-* `#` lines carry comments and units;
-* exactly one header line follows the comments;
-* `frame` and `time_ps` are the standard first two columns where applicable.
+Most tables are TSV. Legacy network tables use whitespace and `#` headers; `# elapsed_ns` records duration for replotting. Only enabled modules write data.
 
 Key columns:
 
@@ -459,11 +532,7 @@ smoothed over the first neighbour shell (CSR graph, mixing 0.15), and passed
 through Fermi/Gaussian gates to obtain the phase propensities. The label is the
 most confident state that also passes the structural gates.
 
-**Cages.** Rings are perceived once per frame on the HOP-gated water subgraph.
-For each guest the facing rings are scored (`2·alignment − 0.15·planarity −
-0.025·distance`) and assembled face by face; closure requires Euler χ = 2,
-connected faces and every edge shared by exactly two faces. Non-closing shells
-fall back to half/partial/incipient/open/distorted classification.
+**Cages.** `auto` and `water` assemble a trivalent connected surface from shared rings before assigning guests. `auto` then scores faces near unmatched guests. Only `guest` uses beam search around every guest.
 
 **Phase.** Face-sharing cage centres form a lattice; the largest connected
 component is the crystal domain. Composition is taken over that domain and
@@ -479,28 +548,7 @@ and a positive slope.
 
 ## Performance
 
-Reference system: 5888 water oxygens, 1024 methane guests, 100 ps frames.
-
-| task | cost |
-|---|---|
-| HOP + cage + phase kernel | ≈ 0.6 s per frame per core |
-| full pipeline (tracking, quality, output) | ≈ 0.9 s per frame on one core |
-| same, default all-core pool | ≈ 0.4 s per frame wall clock |
-| ring scoring / coverage (batched) | a few ms per frame |
-
-A 5001-frame trajectory (500 ns) needs roughly **1.2 h on one core** or
-**25–30 min with 12 workers**.
-
-Practical notes:
-
-* `--cage-pdb-stride 1` writes one PDB per frame (≈ 1.4 MB each); use a stride
-  for production.
-* `guest_shell.dat` has one row per guest per frame; for long runs consider a
-  coarser analysis stride.
-* the parent process does the tracking and writing; beyond ~12 workers it
-  becomes the ceiling.
-
----
+Separate JIT warmup, frame analysis, tracking and file I/O when benchmarking. For long runs use compact mode or reduce PDB output. `--n-procs 0` chooses the available CPU pool. Reduce workers if memory or I/O is limited. See [benchmark methods](benchmarks/PERFORMANCE.md).
 
 ## Parallelism, checkpoints and long runs
 
@@ -532,7 +580,7 @@ with a stored reference:
 ```bash
 python -m hytopo.benchmark_regression \
   -top system.tpr -traj traj.xtc -guest "resname CH4" \
-  --frames 0,500,1000,1500 --golden benchmarks/golden.json
+  --frames 0,500,1000,1500 --golden my_reference.json --write-golden
 ```
 
 It prints the wall time per frame and `REGRESSION : PASSED/FAILED`. Create a
@@ -544,7 +592,7 @@ million-atom systems.
 The test suite:
 
 ```bash
-python -m pytest hytopo/test_core.py      # or: python -m unittest hytopo.test_core
+python -m unittest discover -s hytopo -t .      # or: python -m unittest hytopo.test_core
 ```
 
 ---
@@ -576,15 +624,9 @@ The per-frame building blocks are also importable
 the usual pair is `-water "resname SOL" -oxygen "name OW"`; check with
 `-oxygen "name O"` or `element O`.
 
-**`No cages found`** — did you pass `--find-cages` and `-guest`? Is the guest
-selection correct? Try relaxing the filters with `--no-exclude-liquid` and
-`--include-ice-for-cage`, and inspect `02_cages/guest_shell.dat` to confirm the
-guests have water shells.
+**No cages** — use the prefix shortcut or `--find-cages`. Check periodic dimensions, oxygen names, Å distances and HOP filtering. Closed cages do not require guests.
 
-**Nucleation is not detected on a growth trajectory** — the `adaptive` and
-`commitment` methods assume the run starts from liquid. For systems that begin
-with a hydrate seed, use `--nucleation-method fixed --nucleation-min-size ...`
-or `--no-nucleation`.
+**No nucleation output** — check `05_nucleation/template_check.json`. Pre-existing hydrate suppresses spontaneous nucleation; `--template absent` overrides it. Check `--no-nucleation` and `--skip-hop`.
 
 **Very slow or out of memory** — check `--n-procs` (each worker loads the
 topology itself), reduce `--max-rings-per-guest`/`--beam-width`, or set
@@ -595,40 +637,24 @@ topology itself), reduce `--max-rings-per-guest`/`--beam-width`, or set
 **MDAnalysis cannot read the trajectory** — for GROMACS use `.tpr` + `.xtc`;
 the topology and trajectory must describe the same atoms.
 
-**The network figure is crowded** — reduce `min_edge_weight`/`max_edges`, raise
-`edge_label_min_weight`, or set `show_transition_panel = True` in
-`hytopo/network.py` (all edges stay, the numbers move to the side panel). The
-figure can be regenerated without re-running the analysis:
-
-```python
-from hytopo.network import generate_network_from_tables
-generate_network_from_tables("run/03_tracking", outdir="run")
-```
-
----
+**No pathway figure** — provide multiple samples with guests or use tracking. Check that the relevant table contains changes and plots are enabled.
 
 ## Citation and license
 
-If you use hytopo in published work, please cite the preprint:
+Please cite the journal article and state the software version. See [CITATION.cff](CITATION.cff).
 
-> Zherui Chen, Shuquan Huang, Ke Xu, Zhanbo Li, Xinyu Song, Haijun Wang,
-> Dingyuan Tang, Qingxia Liu, Yajun Deng. *HyTopo: A High-Performance
-> Hierarchical Algorithm for Mapping the Structural Evolution and Transition
-> Networks of Gas Hydrates*. arXiv:2609.37036 (2026).
-> <https://arxiv.org/abs/2609.37036>
+> Zherui Chen, Shuquan Huang, Ke Xu, Zhanbo Li, Xinyu Song, Haijun Wang, Dingyuan Tang, Qingxia Liu, and Yajun Deng. [HyTopo: A High-Performance Hierarchical Algorithm for Mapping the Structural Evolution and Transition Networks of Gas Hydrates](https://pubs.acs.org/enfuem/article/doi/10.1021/acs.energyfuels.6c04935/5498801/HyTopo-A-High-Performance-Hierarchical-Algorithm). *Energy & Fuels* (2026). DOI: [10.1021/acs.energyfuels.6c04935](https://doi.org/10.1021/acs.energyfuels.6c04935).
 
 ```bibtex
-@misc{chen2026hytopo,
-  title  = {HyTopo: A High-Performance Hierarchical Algorithm for Mapping the
-            Structural Evolution and Transition Networks of Gas Hydrates},
+@article{Chen2026HyTopo,
   author = {Chen, Zherui and Huang, Shuquan and Xu, Ke and Li, Zhanbo and
-            Song, Xinyu and Wang, Haijun and Tang, Dingyuan and Liu, Qingxia
-            and Deng, Yajun},
-  year   = {2026},
-  eprint = {2609.37036},
-  archivePrefix = {arXiv},
-  primaryClass = {physics.comp-ph},
-  url    = {https://arxiv.org/abs/2609.37036}
+            Song, Xinyu and Wang, Haijun and Tang, Dingyuan and Liu, Qingxia and Deng, Yajun},
+  title = {{HyTopo}: A High-Performance Hierarchical Algorithm for Mapping the
+           Structural Evolution and Transition Networks of Gas Hydrates},
+  journal = {Energy \& Fuels},
+  year = {2026},
+  doi = {10.1021/acs.energyfuels.6c04935},
+  url = {https://doi.org/10.1021/acs.energyfuels.6c04935}
 }
 ```
 

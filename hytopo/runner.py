@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ProcessPoolExecutor
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
@@ -18,7 +19,7 @@ from .hop import (
     analyze_hop_from_graph,
     build_cage_candidate_mask,
 )
-from .neighbor import build_cage_oo_graph, build_oo_graph, set_numba_enabled
+from .neighbor import add_framework_bromide, build_cage_oo_graph, build_oo_graph, set_numba_enabled
 from .nucleation import (
     NucleationAnalyzer,
     create_nucleation_analyzer,
@@ -50,6 +51,7 @@ class FramePayload:
     box: np.ndarray
     oxygen_positions: np.ndarray
     guest_positions: np.ndarray
+    bromide_positions: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -64,9 +66,26 @@ class FrameAnalysisResult:
 
 
 def run(config: AnalysisConfig) -> None:
-    start_wall_time = time.time()
+    from .initial_state import (
+        resolve_selections,
+        check_template,
+        SiteFlux,
+        time_warning,
+    )
+    from dataclasses import replace
 
+    start_wall_time = time.time()
+    config = resolve_selections(config)
     context = create_context(config)
+    warning = time_warning(config.trajectory, context)
+    if warning:
+        print(f"Warning: {warning}", flush=True)
+        config = replace(
+            config, trajectory=replace(config.trajectory, source_warning=warning)
+        )
+    config = check_template(config, context)
+    config.log()
+    flux = SiteFlux() if config.find_cages else None
     print_context_summary(context, config.runtime.quiet)
 
     tracker: Optional[CageTracker] = create_cage_tracker(config)
@@ -88,6 +107,7 @@ def run(config: AnalysisConfig) -> None:
             if not config.runtime.quiet:
                 print("No checkpoint found; starting from the first frame.")
         else:
+            flux = checkpoint_state.flux
             if checkpoint_state.tracker is not None:
                 tracker = checkpoint_state.tracker
             if checkpoint_state.phase_tracker is not None:
@@ -117,6 +137,13 @@ def run(config: AnalysisConfig) -> None:
         context.atom_metadata,
         append=checkpoint_state is not None,
     )
+    if config.find_cages and context.site_map:
+        from pathlib import Path
+        path = Path(config.output.cage_stat_path).with_name("guest_sites.tsv")
+        with path.open("w", encoding="utf-8") as handle:
+            handle.write("guest_id\tselector\tresindex\tresid\tresname\tselection\n")
+            for row in context.site_map:
+                handle.write("\t".join(map(str, row)) + "\n")
 
     completed = False
     total_frames_analyzed = (
@@ -142,6 +169,8 @@ def run(config: AnalysisConfig) -> None:
         for result in frame_results:
             total_frames_analyzed += 1
             progress.update()
+            if flux is not None:
+                flux.update(result)
 
             if tracker is not None and result.cage_result is not None:
                 tracker.update(
@@ -154,6 +183,8 @@ def run(config: AnalysisConfig) -> None:
                 )
 
             if nucleation is not None:
+                if nucleation.path is not None:
+                    nucleation.path.update(result)
                 nucleation.update(
                     frame_index=result.frame_index,
                     time=result.time_ps,
@@ -186,6 +217,7 @@ def run(config: AnalysisConfig) -> None:
                     tracker=tracker,
                     phase_tracker=phase_tracker,
                     nucleation=nucleation,
+                    flux=flux,
                     offsets={
                         **output.offsets(),
                         **(tracker.stream_offsets() if tracker is not None else {}),
@@ -199,13 +231,15 @@ def run(config: AnalysisConfig) -> None:
             try:
                 from .network import generate_network_from_tracker
 
-                generate_network_from_tracker(tracker, config.output.outdir)
+                generate_network_from_tracker(tracker, config.output.outdir, plot=config.output.make_plots)
             except Exception as e:
                 if not config.runtime.quiet:
                     print(f"Note: Could not generate transition network: {e}")
 
         if phase_tracker is not None:
             phase_tracker.write_outputs(config.output.outdir)
+        if flux is not None:
+            flux.write(config)
 
         completed = True
 
@@ -213,12 +247,14 @@ def run(config: AnalysisConfig) -> None:
         progress.finish()
         output.close()
 
-    if completed:
-        clear_checkpoint(config)
-
     nuc_result = None
     if completed and nucleation is not None:
         nuc_result = nucleation.write_outputs(config.output.outdir)
+        if nucleation.path is not None:
+            nuc_result.path_summary = nucleation.path.write(config, context, nuc_result.nucleation_frame)
+
+    if completed:
+        clear_checkpoint(config)
 
     elapsed_wall_time = time.time() - start_wall_time
     try:
@@ -240,6 +276,14 @@ def run(config: AnalysisConfig) -> None:
     files = generate_all_visualizations(config, make_plots=make_plots)
     print_visualization_summary(files, config.runtime.quiet)
 
+    if make_plots and not config.output.write_report:
+        from .report import _plot_nucleation, _plot_phase
+        from .output_layout import NUCLEATION
+        out=config.output
+        if phase_tracker:
+            _plot_phase(out.path('hydrate_phase_domains.png'),out.path('hydrate_phase_timeseries.dat'))
+        if nuc_result and config.nucleation.write_timeseries:
+            _plot_nucleation(out.path('nucleation.png'),out.path(config.nucleation.timeseries_name,NUCLEATION),nuc_result)
     if getattr(config.output, "write_report", True):
         try:
             from .report import generate_html_report
@@ -314,11 +358,23 @@ def analyze_frames_parallel(
         initializer=init_analysis_worker,
         initargs=(config,),
     ) as executor:
-        yield from executor.map(
-            analyze_worker_frame,
-            context.frames,
-            chunksize=chunksize,
-        )
+        # Executor.map before Python 3.14 eagerly queues the entire trajectory.
+        # Bound outstanding frames when the ordered writer lags the workers.
+        pending = deque()
+        for start in range(0, len(context.frames), chunksize):
+            pending.append(
+                executor.submit(
+                    _worker_chunk, context.frames[start : start + chunksize]
+                )
+            )
+            if len(pending) >= 2 * n_processes:
+                yield from pending.popleft().result()
+        for task in pending:
+            yield from task.result()
+
+
+def _worker_chunk(indices):
+    return [analyze_worker_frame(i) for i in indices]
 
 
 _WORKER_CONFIG: Optional[AnalysisConfig] = None
@@ -334,7 +390,13 @@ def analyze_worker_frame(frame_index: int) -> FrameAnalysisResult:
     if _WORKER_CONFIG is None:
         raise RuntimeError("Analysis worker is not initialized.")
     frame = read_worker_frame(int(frame_index))
-    return slim_result(analyze_frame_payload(make_frame_payload(frame), _WORKER_CONFIG))
+    result=slim_result(analyze_frame_payload(make_frame_payload(frame), _WORKER_CONFIG))
+    # Only the partial shell gate uses guest objects in the parent. The full
+    # table is already represented by shell_rows, not needed twice over IPC.
+    if result.cage_result is not None:
+        c=result.cage_result
+        c.guest_results=[r for r in c.guest_results if r.status=="partial"] if _WORKER_CONFIG.nucleation.nucleus_path else []
+    return result
 
 
 def slim_result(result: FrameAnalysisResult) -> FrameAnalysisResult:
@@ -394,6 +456,7 @@ def make_frame_payload(frame: Any) -> FramePayload:
         box=np.asarray(frame.box).copy(),
         oxygen_positions=np.asarray(frame.oxygen_positions).copy(),
         guest_positions=np.asarray(guest_positions, dtype=np.float64).copy(),
+        bromide_positions=getattr(frame, "bromide_positions", None),
     )
 
 
@@ -419,6 +482,9 @@ def analyze_frame_payload(
         hop_result = make_unclassified_hop_result(len(payload.oxygen_positions))
 
     cage_result: Optional[CageAnalysisResult] = None
+    # Water atoms remain the prefix for HOP/labels. Cage node IDs index
+    # this expanded array throughout tracking, phase analysis and output.
+    framework = payload.oxygen_positions
 
     if config.find_cages:
         if config.run_hop:
@@ -443,23 +509,39 @@ def analyze_frame_payload(
                 cutoff=config.cage.oo_cutoff,
             )
 
+        if payload.bromide_positions is not None:
+            framework = np.vstack((framework, payload.bromide_positions))
+            cage_graph = add_framework_bromide(
+                cage_graph, framework, payload.box, config.trajectory.br_o_cutoff
+            )
+            # Pure-water HOP coordination is incomplete near substitutions.
+            # Keep HOP labels for diagnostics, but do not gate the ionic graph.
+            candidate_mask = np.ones(len(framework), dtype=bool)
         cage_result = analyze_cages_for_frame(
             frame=payload.frame_index,
-            oxygen_pos=payload.oxygen_positions,
+            oxygen_pos=framework,
             guest_pos=payload.guest_positions,
             hop_labels=hop_result.labels,
             box=payload.box,
             global_graph=cage_graph,
             candidate_mask=candidate_mask,
             params=config.cage,
+            retain_faces=config.nucleation.nucleus_path,
             quiet=(config.runtime.quiet or not config.runtime.verbose_guests),
         )
+        if payload.bromide_positions is not None:
+            n_water = len(payload.oxygen_positions)
+            for cage in cage_result.cages:
+                cage.n_bromide = sum(v >= n_water for v in cage.nodes)
+        if not config.output.write_shell_table:
+            cage_result.shell_rows = []
+            cage_result.guest_results = [r for r in cage_result.guest_results if r.status == "partial"]
 
     return FrameAnalysisResult(
         frame_index=payload.frame_index,
         time_ps=payload.time_ps,
         box=payload.box,
-        oxygen_positions=payload.oxygen_positions,
+        oxygen_positions=framework,
         guest_positions=payload.guest_positions,
         hop_result=hop_result,
         cage_result=cage_result,

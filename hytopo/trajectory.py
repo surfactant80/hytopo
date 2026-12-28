@@ -12,6 +12,7 @@ from .guest import (
     DEFAULT_BOND_SCALE,
     GuestGrouping,
     group_centres,
+    grouping_from_labels,
     grouping_by_bonds,
     grouping_by_residue,
     should_use_bonded,
@@ -34,6 +35,7 @@ class FrameData:
     box: np.ndarray
     oxygen_positions: np.ndarray
     guest_positions: Optional[np.ndarray]
+    bromide_positions: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -47,6 +49,8 @@ class TrajectoryContext:
     extxyz_oxygen_indices: Optional[np.ndarray] = None
     extxyz_guest_indices: Optional[np.ndarray] = None
     guest_grouping: Optional[GuestGrouping] = None
+    bromide_atoms: Any = None
+    site_map: tuple = ()
 
     @property
     def n_oxygen(self) -> int:
@@ -321,28 +325,62 @@ def create_extxyz_context(config: AnalysisConfig) -> TrajectoryContext:
     )
 
 
+def select_sites(universe, selections):
+    """Stable IDs in selection order, then topology residue order."""
+    groups, labels, mapping = [], [], []
+    for selector, query in enumerate(selections):
+        atoms = universe.select_atoms(query)
+        if not len(atoms):
+            raise ValueError(f"Empty guest site selection: {query}")
+        residues, inverse = np.unique(atoms.resindices, return_inverse=True)
+        labels.append(inverse + len(mapping))
+        groups.append(atoms)
+        for rid in residues:
+            res = universe.residues[int(rid)]
+            mapping.append((len(mapping), selector, int(rid), res.resid, res.resname, query))
+    indices = np.concatenate([g.indices for g in groups])
+    if len(np.unique(indices)) != len(indices):
+        raise ValueError("Guest site selections must not share atoms.")
+    return (universe.atoms[indices], grouping_from_labels(np.concatenate(labels), "sites"),
+            tuple(mapping))
+
+
 def create_context(config: AnalysisConfig) -> TrajectoryContext:
     if is_extxyz_input(config.trajectory):
+        if config.trajectory.guest_sites or config.trajectory.framework_br:
+            raise ValueError("Guest sites and framework Br require a topology with residues.")
         return create_extxyz_context(config)
 
     universe = load_universe(config.trajectory)
 
     oxygen_atoms = select_oxygen_atoms(universe, config.trajectory)
-    guest_atoms = select_guest_atoms(
-        universe=universe,
-        config=config.trajectory,
-        require_guest=config.find_cages,
-    )
+    traj = config.trajectory
+    site_map = ()
+    if traj.guest_sites:
+        guest_atoms, guest_grouping, site_map = select_sites(universe, traj.guest_sites)
+    else:
+        guest_atoms = select_guest_atoms(
+            universe, traj, require_guest=config.find_cages and config.cage.search == "guest"
+        )
+        guest_grouping = build_topology_guest_grouping(guest_atoms, universe, config)
+    bromide = universe.select_atoms(traj.framework_br) if traj.framework_br else None
+    if bromide is not None and not len(bromide):
+        raise ValueError("No atoms matched --framework-br.")
+    if traj.guest_sites or bromide is not None:
+        indices = np.concatenate([g.indices for g in (oxygen_atoms, guest_atoms, bromide)
+                                  if g is not None])
+        if len(np.unique(indices)) != len(indices):
+            raise ValueError("Water oxygen, guest sites and bromide must be disjoint.")
 
     frames = build_frame_list(universe, config.trajectory)
     if len(frames) == 0:
         raise RuntimeError("No frames selected. Check start/stop/stride.")
 
     atom_metadata = collect_atom_metadata(oxygen_atoms)
-    guest_grouping = build_topology_guest_grouping(guest_atoms, universe, config)
-
     return TrajectoryContext(
         universe=universe,
+        bromide_atoms=bromide,
+        site_map=site_map,
         oxygen_atoms=oxygen_atoms,
         guest_atoms=guest_atoms,
         atom_metadata=atom_metadata,
@@ -400,6 +438,8 @@ def read_frame(context: TrajectoryContext, frame_index: int) -> FrameData:
 
     return FrameData(
         frame_index=int(ts.frame),
+        bromide_positions=(context.bromide_atoms.positions.astype(np.float64)
+                            if context.bromide_atoms is not None else None),
         time_ps=float(ts.time),
         box=np.asarray(ts.dimensions, dtype=np.float64).copy(),
         oxygen_positions=oxygen_positions,
@@ -461,7 +501,7 @@ def print_context_summary(context: TrajectoryContext, quiet: bool = False) -> No
     print(f"oxygen atoms:        {summary['n_oxygen']}")
     print(f"guest atoms:         {summary['n_guest_atoms']}")
     print(
-        f"guest molecules:     {summary['n_guest']} "
+        f"guest centres:       {summary['n_guest']} "
         f"(grouping: {summary['guest_grouping']})"
     )
     print("")

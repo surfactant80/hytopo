@@ -615,6 +615,10 @@ def fit_many_rings(
         nodes[index, :size] = cycle
         valid[index, :size] = True
 
+    return fit_ring_arrays(nodes, valid, oxygen_pos, box)
+
+
+def fit_ring_arrays(nodes, valid, oxygen_pos, box):
     positions = np.asarray(oxygen_pos, dtype=np.float64)
     coords = positions[nodes]
     ref = coords[:, 0:1, :].copy()

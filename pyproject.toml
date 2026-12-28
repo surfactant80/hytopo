@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hytopo"
-version = "1.0.4"
+version = "1.1.1"
 description = "Hydrate topology analyzer: HOP classification, cage recognition, cage tracking, phase and nucleation analysis for molecular dynamics trajectories"
 readme = "README.md"
 license = "LGPL-3.0-or-later"
@@ -41,6 +41,11 @@ dependencies = [
     "networkx>=2.8",
 ]
 
+[project.urls]
+Repository = "https://github.com/surfactant80/hytopo"
+Documentation = "https://github.com/surfactant80/hytopo#readme"
+Paper = "https://doi.org/10.1021/acs.energyfuels.6c04935"
+
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
@@ -57,3 +62,6 @@ hytopo = [
     "ideal_crystal/*.pdb",
     "ideal_crystal/*.json",
 ]
+
+[tool.setuptools.data-files]
+"share/doc/hytopo" = ["README.md", "README.zh-CN.md", "CITATION.cff", "CHANGELOG.md", "CHANGELOG.zh-CN.md"]

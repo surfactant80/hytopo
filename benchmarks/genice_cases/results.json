@@ -1,0 +1,233 @@
+{
+  "genice2": "2.2.12.4",
+  "cases": {
+    "sI_mix": {
+      "passed": true,
+      "structure": "sI_mix.gro",
+      "arguments": "sI -r 2 2 2 -g 12=me -g 14=co2",
+      "selections": [
+        "-guest",
+        "resname Me CO2"
+      ],
+      "waters": 368,
+      "sites": 64,
+      "counts": {
+        "5^12": 16,
+        "5^12_6^2": 48
+      },
+      "empty": {},
+      "br_containing": 0
+    },
+    "sII_empty": {
+      "passed": true,
+      "structure": "sII_empty.gro",
+      "arguments": "sII",
+      "selections": [],
+      "waters": 136,
+      "sites": 0,
+      "counts": {
+        "5^12": 16,
+        "5^12_6^4": 8
+      },
+      "empty": {
+        "5^12": 16,
+        "5^12_6^4": 8
+      },
+      "br_containing": 0
+    },
+    "sII_thf": {
+      "passed": true,
+      "structure": "sII_thf.gro",
+      "arguments": "sII -g 16=thf",
+      "selections": [
+        "-guest",
+        "resname THF"
+      ],
+      "waters": 136,
+      "sites": 8,
+      "counts": {
+        "5^12": 16,
+        "5^12_6^4": 8
+      },
+      "empty": {
+        "5^12": 16
+      },
+      "br_containing": 0
+    },
+    "sII_cp": {
+      "passed": true,
+      "structure": "sII_cp.gro",
+      "arguments": "sII -g 16=hycp",
+      "selections": [
+        "-guest",
+        "resname CP"
+      ],
+      "waters": 136,
+      "sites": 8,
+      "counts": {
+        "5^12": 16,
+        "5^12_6^4": 8
+      },
+      "empty": {
+        "5^12": 16
+      },
+      "br_containing": 0
+    },
+    "sII_three_species": {
+      "passed": true,
+      "structure": "sII_three_species.gro",
+      "arguments": "sII -g 16=thf -G 0=ch4 -G 1=co2",
+      "selections": [
+        "-guest",
+        "resname CH4 CO2 THF"
+      ],
+      "waters": 136,
+      "sites": 10,
+      "counts": {
+        "5^12": 16,
+        "5^12_6^4": 8
+      },
+      "empty": {
+        "5^12": 14
+      },
+      "br_containing": 0
+    },
+    "sII_mix": {
+      "passed": true,
+      "structure": "sII_mix.gro",
+      "arguments": "sII -g 12=ch4 -g 16=thf",
+      "selections": [
+        "-guest",
+        "resname CH4 THF"
+      ],
+      "waters": 136,
+      "sites": 24,
+      "counts": {
+        "5^12": 16,
+        "5^12_6^4": 8
+      },
+      "empty": {},
+      "br_containing": 0
+    },
+    "sH": {
+      "passed": true,
+      "structure": "sH.gro",
+      "arguments": "sH -r 2 1 2",
+      "selections": [],
+      "waters": 272,
+      "sites": 0,
+      "counts": {
+        "5^12": 24,
+        "4^3_5^6_6^3": 16,
+        "5^12_6^8": 8
+      },
+      "empty": {
+        "5^12": 24,
+        "4^3_5^6_6^3": 16,
+        "5^12_6^8": 8
+      },
+      "br_containing": 0
+    },
+    "TS1": {
+      "passed": true,
+      "structure": "TS1.gro",
+      "arguments": "TS1 -r 1 1 2",
+      "selections": [],
+      "waters": 344,
+      "sites": 0,
+      "counts": {
+        "5^12_6^2": 32,
+        "5^12_6^3": 8,
+        "5^12": 20
+      },
+      "empty": {
+        "5^12_6^2": 32,
+        "5^12_6^3": 8,
+        "5^12": 20
+      },
+      "br_containing": 0
+    },
+    "HS1": {
+      "passed": true,
+      "structure": "HS1.gro",
+      "arguments": "HS1",
+      "selections": [],
+      "waters": 80,
+      "sites": 0,
+      "counts": {
+        "5^12_6^2": 4,
+        "5^12": 6,
+        "5^12_6^3": 4
+      },
+      "empty": {
+        "5^12_6^2": 4,
+        "5^12": 6,
+        "5^12_6^3": 4
+      },
+      "br_containing": 0
+    },
+    "HS1_tba": {
+      "passed": true,
+      "structure": "HS1_tba.gro",
+      "arguments": "HS1 -c 0=N -a 2=Br -H 0=Bu:0 -H 9=Bu:0 -H 2=Bu:0 -H 7=Bu:0 --depol=optimal",
+      "selections": [
+        "--framework-br",
+        "name Br",
+        "--br-o-cutoff",
+        "3.6",
+        "--guest-site",
+        "resname G0 and name C2 C3 C4"
+      ],
+      "waters": 78,
+      "sites": 4,
+      "counts": {
+        "5^12": 4,
+        "5^12_6^2": 2,
+        "5^12_6^3": 4,
+        "open_cage": 2,
+        "partial": 2
+      },
+      "empty": {
+        "5^12": 4,
+        "5^12_6^2": 2,
+        "5^12_6^3": 4
+      },
+      "br_containing": 4
+    },
+    "HS1_no_sites": {
+      "passed": true,
+      "structure": "HS1_tba.gro",
+      "arguments": "HS1 -c 0=N -a 2=Br -H 0=Bu:0 -H 9=Bu:0 -H 2=Bu:0 -H 7=Bu:0 --depol=optimal",
+      "selections": [
+        "--framework-br",
+        "name Br",
+        "--br-o-cutoff",
+        "3.6"
+      ],
+      "waters": 78,
+      "sites": 0,
+      "counts": {
+        "5^12": 4,
+        "5^12_6^2": 2,
+        "5^12_6^3": 4
+      },
+      "empty": {
+        "5^12": 4,
+        "5^12_6^2": 2,
+        "5^12_6^3": 4
+      },
+      "br_containing": 1
+    },
+    "ice_Ih": {
+      "passed": true,
+      "structure": "ice_Ih.gro",
+      "arguments": "1h -r 3 3 3",
+      "selections": [],
+      "waters": 432,
+      "sites": 0,
+      "counts": {},
+      "empty": {},
+      "br_containing": 0
+    }
+  }
+}

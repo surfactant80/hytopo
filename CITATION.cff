@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use HyTopo, please cite the Energy & Fuels article below and identify the software version."
+title: HyTopo
+version: 1.1.1
+type: software
+license: LGPL-3.0-or-later
+repository-code: https://github.com/surfactant80/hytopo
+authors:
+  - name: HyTopo developers
+preferred-citation:
+  type: article
+  title: "HyTopo: A High-Performance Hierarchical Algorithm for Mapping the Structural Evolution and Transition Networks of Gas Hydrates"
+  authors:
+    - family-names: Chen
+      given-names: Zherui
+    - family-names: Huang
+      given-names: Shuquan
+    - family-names: Xu
+      given-names: Ke
+    - family-names: Li
+      given-names: Zhanbo
+    - family-names: Song
+      given-names: Xinyu
+    - family-names: Wang
+      given-names: Haijun
+    - family-names: Tang
+      given-names: Dingyuan
+    - family-names: Liu
+      given-names: Qingxia
+    - family-names: Deng
+      given-names: Yajun
+  journal: "Energy & Fuels"
+  year: 2026
+  doi: 10.1021/acs.energyfuels.6c04935
+  url: https://pubs.acs.org/enfuem/article/doi/10.1021/acs.energyfuels.6c04935/5498801/HyTopo-A-High-Performance-Hierarchical-Algorithm

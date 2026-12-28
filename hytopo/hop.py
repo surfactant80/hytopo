@@ -623,6 +623,52 @@ def calc_pair_correlations_vectorized(
     return correlations
 
 
+@njit(cache=True)
+def _real_l3_correlations(indices, vectors, pairs, eps):
+    """Real orthonormal l=3 basis, equivalent to the complex Y3m dot product.
+
+    Pull sqrt(7/(4*pi))/4 outside the sum. The +/-m pair contributes
+    sqrt(2) times the real and imaginary parts of the positive m harmonic.
+    """
+    q = np.zeros((len(indices), 7), np.float64)
+    norm = np.zeros(len(indices), np.float64)
+    scale = np.sqrt(7.0 / (4.0 * np.pi)) / 4.0
+    for i in range(len(indices)):
+        for k in range(4):
+            if indices[i, k] < 0:
+                break
+            x, y, z = vectors[i, k]
+            r = np.sqrt(x * x + y * y + z * z)
+            if r <= eps:
+                x, y, z = 1.0, 0.0, 0.0
+            else:
+                x, y, z = x / r, y / r, z / r
+            a = np.sqrt(3.0 / 8.0) * (5 * z * z - 1)
+            b = np.sqrt(15.0 / 4.0) * z
+            c = np.sqrt(5.0 / 8.0)
+            q[i, 0] += 0.5 * z * (5 * z * z - 3)
+            q[i, 1] -= a * x
+            q[i, 2] -= a * y
+            q[i, 3] += b * (x * x - y * y)
+            q[i, 4] += b * 2 * x * y
+            q[i, 5] -= c * x * (x * x - 3 * y * y)
+            q[i, 6] -= c * y * (3 * x * x - y * y)
+        else:
+            for j in range(7):
+                norm[i] += q[i, j] ** 2
+            norm[i] = np.sqrt(norm[i]) * scale
+    result = np.full(len(pairs), np.nan)
+    for k in range(len(pairs)):
+        i, j = pairs[k]
+        if norm[i] > eps and norm[j] > eps:
+            dot = 0.0
+            for m in range(7):
+                dot += q[i, m] * q[j, m]
+            denom = norm[i] * norm[j]
+            result[k] = dot * scale * scale / denom if denom > eps else 0.0
+    return result
+
+
 def calculate_local_descriptors(
     graph: NeighborGraph,
     params: HopParameters,
@@ -636,18 +682,23 @@ def calculate_local_descriptors(
         params.eps,
     )
 
-    q3m, q3m_valid = calc_q3m_all_vectorized(
-        nearest4.indices,
-        nearest4.vectors,
-        params.eps,
-    )
+    if use_numba and NUMBA_AVAILABLE:
+        correlations = _real_l3_correlations(
+            nearest4.indices, nearest4.vectors, graph.pairs, params.eps
+        )
+    else:
+        q3m, q3m_valid = calc_q3m_all_vectorized(
+            nearest4.indices,
+            nearest4.vectors,
+            params.eps,
+        )
 
-    correlations = calc_pair_correlations_vectorized(
-        q3m,
-        q3m_valid,
-        graph.pairs,
-        params.eps,
-    )
+        correlations = calc_pair_correlations_vectorized(
+            q3m,
+            q3m_valid,
+            graph.pairs,
+            params.eps,
+        )
 
     finite = np.isfinite(correlations)
     c_safe = np.zeros_like(correlations)
@@ -884,14 +935,6 @@ def build_cage_candidate_mask(
         mask &= ~confident_liquid
 
     return mask.astype(np.bool_, copy=False)
-
-
-
-
-
-
-
-
 
 
 def call_kernel(function, use_numba: bool, *args):

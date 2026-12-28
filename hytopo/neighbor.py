@@ -279,6 +279,23 @@ def build_oo_graph(
     )
 
 
+def add_framework_bromide(graph, positions, box, cutoff):
+    """Append Br nodes and Br-O edges, never Br-Br edges, to a water graph."""
+    n = graph.n_atoms
+    extra, distances = capped_distance(
+        positions[:n], positions[n:], max_cutoff=cutoff, box=box
+    )
+    extra[:, 1] += n
+    pairs = np.concatenate((graph.pairs, extra))
+    ptr, indices, degree = run_kernel(build_csr_numba, len(positions), pairs)
+    return NeighborGraph(
+        len(positions), max(graph.cutoff, cutoff), pairs,
+        np.concatenate((graph.distances, distances)),
+        np.concatenate((graph.vectors, minimum_image_vectors(positions, extra, box))),
+        ptr, indices, degree,
+    )
+
+
 def build_cage_oo_graph(
     positions: np.ndarray,
     box: np.ndarray,

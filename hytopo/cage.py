@@ -6,7 +6,7 @@ from typing import Iterator, Optional, Sequence
 
 import numpy as np
 
-from .config import TARGETS, TYPE_PRIORITY, CageParameters
+from .config import COMPLETE_TYPES, TARGETS, TYPE_PRIORITY, CageParameters
 from .neighbor import (
     NeighborGraph,
     build_local_graph_from_nodes,
@@ -59,6 +59,12 @@ class Cage:
     frame: int
     euler: int
     closure: float
+    n_bromide: int = 0
+    occupant_ids: Optional[tuple[int, ...]] = None
+
+    @property
+    def status(self):
+        return "complete" if self.cage_type in COMPLETE_TYPES else "partial"
 
 
 @dataclass
@@ -142,6 +148,12 @@ class CageAnalysisResult:
     n_local_cycles_total: int
     n_local_rings_total: int
     guest_environments: list[str] = field(default_factory=list)
+    face_nodes: dict = field(default_factory=dict)
+
+    @property
+    def empty_counts(self) -> Counter:
+        """Cages without a matching guest from the supplied selection."""
+        return Counter(c.cage_type for c in self.cages if c.guest_id < 0)
 
 
 def signature(ring_ids: tuple[int, ...], rings: list[GuestRing]) -> tuple[int, int, int]:
@@ -1237,7 +1249,13 @@ def analyze_cages_for_frame(
     params: CageParameters,
     quiet: bool = False,
     hop_labels: Optional[np.ndarray] = None,
+    retain_faces: bool = False,
 ) -> CageAnalysisResult:
+    if params.search in ("auto", "water"):
+        from .water_cages import search
+        return search(frame, oxygen_pos, guest_pos, box, global_graph, candidate_mask,
+                      params, hop_labels, quiet=quiet, retain_faces=retain_faces)
+
     if guest_pos is None or len(guest_pos) == 0:
         return CageAnalysisResult(
             frame=int(frame),

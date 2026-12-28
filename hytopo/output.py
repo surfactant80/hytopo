@@ -10,7 +10,8 @@ from .config import (
     CAGE_BETA, 
     CAGE_ELEMENT, 
     CAGE_RESNAME, 
-    CAGE_TYPES
+    CAGE_TYPES,
+    COMPLETE_TYPES,
 )
 from .trajectory import AtomMetadata
 from .hop import HopResult
@@ -30,6 +31,7 @@ class OutputManager:
         append: bool = False,
     ):
         self.cfg = config
+        self.water_search = config.cage.search != "guest"
         self.meta = atom_metadata
         self.out_cfg = config.output
         self.append = append
@@ -62,7 +64,8 @@ class OutputManager:
         self.shell_stat_file = None
         if self.cfg.find_cages:
             self.cage_stat_file = open(self.out_cfg.cage_stat_path, mode)
-            self.shell_stat_file = open(self.out_cfg.shell_stat_path, mode)
+            if self.out_cfg.write_shell_table:
+                self.shell_stat_file = open(self.out_cfg.shell_stat_path, mode)
             if not append:
                 self._write_cage_stat_header()
 
@@ -90,7 +93,15 @@ class OutputManager:
     def _write_cage_stat_header(self):
         # 写入简单的笼子计数表头
         cols = ["frame", "n_oxygen", "n_guest"] + CAGE_TYPES + ["total"]
+        if self.water_search:
+            cols += ["empty_total"] + [f"empty_{name}" for name in COMPLETE_TYPES]
+        if self.cfg.cage.search == "auto":
+            cols += ["complete_total", "partial_total"]
+        if self.cfg.trajectory.framework_br:
+            cols += ["br_containing"]
         self.cage_stat_file.write("\t".join(cols) + "\n")
+        if self.shell_stat_file is None:
+            return
         self.shell_stat_file.write(
             "frame\tguest_id\tn4\tn5\tn6\tn_faces\tclosure\tboundary_edges\t"
             "euler\tconnected\tcoverage\tnearest_target\ttarget_distance\t"
@@ -181,10 +192,18 @@ class OutputManager:
             + counts
             + [str(res.n_cages)]
         )
+        if self.water_search:
+            empty = res.empty_counts
+            row += [str(sum(empty.values()))] + [str(empty[t]) for t in COMPLETE_TYPES]
+        if self.cfg.cage.search == "auto":
+            complete = sum(res.counts[t] for t in COMPLETE_TYPES)
+            row += [str(complete), str(res.n_cages-complete)]
+        if self.cfg.trajectory.framework_br:
+            row.append(str(sum(c.n_bromide > 0 for c in res.cages)))
         self.cage_stat_file.write("\t".join(row) + "\n")
 
         # 写入 shell 详细信息：一帧 1024 行，逐行 write 是父进程的主要串行开销
-        if res.shell_rows:
+        if self.shell_stat_file and res.shell_rows:
             self.shell_stat_file.write(
                 "".join("\t".join(map(str, shell_row)) + "\n" for shell_row in res.shell_rows)
             )
@@ -236,14 +255,15 @@ class OutputManager:
                 serial += 1
 
                 for local_index, node_index in enumerate(cage.nodes):
+                    atom = "Br" if node_index >= len(self.meta.atom_ids) else element
                     serial_map[(cage_index, node_index)] = serial
                     handle.write(
                         format_pdb_atom_line(
                             serial=serial,
-                            name=element,
+                            name=atom,
                             resname=resname,
                             resid=cage_index,
-                            element=element,
+                            element=atom,
                             pos=cage_pos[local_index],
                             occ=1.0,
                             beta=beta,

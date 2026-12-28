@@ -72,7 +72,7 @@ def _build_signature(phase: str) -> Optional[dict]:
     positions_o = wrap_point(oxygen.positions.astype(np.float64), box)
     positions_c = wrap_point(guests.positions.astype(np.float64), box)
 
-    params = CageParameters()
+    params = CageParameters(search="guest")
     graph = build_cage_oo_graph(positions_o, box, params.oo_cutoff)
     result = analyze_cages_for_frame(
         0, positions_o, positions_c, box, graph, None, params, quiet=True

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import math
+from pathlib import Path
+import sys
 from typing import Optional
 
 from .config import (
@@ -33,14 +36,14 @@ def nonnegative_int(value: str) -> int:
 
 def positive_float(value: str) -> float:
     parsed = float(value)
-    if parsed <= 0.0:
+    if not math.isfinite(parsed) or parsed <= 0.0:
         raise argparse.ArgumentTypeError("must be a positive float")
     return parsed
 
 
 def probability(value: str) -> float:
     parsed = float(value)
-    if parsed < 0.0 or parsed > 1.0:
+    if not 0 <= parsed <= 1:
         raise argparse.ArgumentTypeError("must be between 0 and 1")
     return parsed
 
@@ -53,9 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
             "HOP water classification runs first. Cage search is optional "
             "and can automatically exclude liquid-like water molecules."
         ),
+        epilog="Examples: hytopo npt | hytopo ARAS1 --template present | hytopo committor --help",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
+    from . import __version__
+
+    parser.add_argument("--version", action="version", version=f"HyTopo {__version__}")
     add_input_arguments(parser)
     add_frame_arguments(parser)
     add_analysis_mode_arguments(parser)
@@ -72,12 +79,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def add_input_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("prefix", nargs="?", help="Shortcut: path stem for .tpr/.xtc, or a structure. Enables compact automatic analysis.")
     group = parser.add_argument_group("input")
 
     group.add_argument(
         "-top",
         "--top",
-        required=True,
+        required=False,
         help="Topology/structure file or periodic EXTXYZ trajectory (.xyz/.extxyz/.etxyz).",
     )
     group.add_argument(
@@ -104,6 +112,12 @@ def add_input_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help='Guest atom/molecule selection, e.g. "resname CH4" or EXTXYZ "element C".',
     )
+    group.add_argument("--guest-site", action="append", default=[], metavar="SELECTION",
+                       help="Repeat for separate guest sites. One centre per selection per residue; replaces -guest.")
+    group.add_argument("--framework-br", metavar="SELECTION",
+                       help="Bromide nodes in the cage graph only (not HOP or guests).")
+    group.add_argument("--br-o-cutoff", type=positive_float,
+                       help="Br-O cutoff in angstroms; required with --framework-br.")
     group.add_argument(
         "-guest-grouping",
         "--guest-grouping",
@@ -161,6 +175,12 @@ def add_analysis_mode_arguments(parser: argparse.ArgumentParser) -> None:
         help="Skip HOP classification. Mainly for debugging. Liquid filtering for cage search will be unavailable.",
     )
     group.add_argument(
+        "--cage-search",
+        choices=("auto", "water", "guest"),
+        default="auto",
+        help="Auto: closed cages plus guest-only partials. Water: closed only. Guest: legacy beam.",
+    )
+    group.add_argument(
         "--find-cages",
         action="store_true",
         help="Enable hydrate cage search after HOP classification.",
@@ -184,6 +204,8 @@ def add_analysis_mode_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_output_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("output")
+    group.add_argument("--lifetime-target-ps",type=positive_float,help="Plan at least ten saved samples per target lifetime. Enables cage analysis.")
+    group.add_argument("--md-step-ps",type=positive_float,help="Verified production MD time step for the optional output-cadence snippet.")
 
     group.add_argument(
         "-outdir",
@@ -481,7 +503,40 @@ def add_phase_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_nucleation_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--template",
+        choices=("auto", "present", "absent"),
+        default="auto",
+        help="Auto-test input frame zero for pre-existing hydrate. Use absent to force nucleation analysis.",
+    )
     group = parser.add_argument_group("nucleation parameters")
+    group.add_argument(
+        "--nucleus-path",
+        action="store_true",
+        help="Trace local shared-face embryos and export candidate sites. Implies --find-cages.",
+    )
+    group.add_argument(
+        "--nucleus-only",
+        action="store_true",
+        help="Enable nucleus path without phase/tracker, full shell, atom or trajectory PDB output.",
+    )
+    group.add_argument(
+        "--nucleus-min-cages",
+        type=positive_int,
+        default=3,
+        help="Minimum number of connected cages/shells, including at least one closed cage.",
+    )
+    group.add_argument("--nucleus-window-ps", type=positive_float, default=1000.0)
+    group.add_argument("--nucleus-horizon-ps", type=positive_float, default=5000.0)
+    group.add_argument(
+        "--nucleus-gap-ps",
+        type=float,
+        default=100.0,
+        help="Maximum duration of missing observations in a lineage.",
+    )
+    group.add_argument("--nucleus-closure", type=probability, default=0.45)
+    group.add_argument("--nucleus-overlap", type=probability, default=0.4)
+    group.add_argument("--nucleus-support", type=probability, default=0.7)
 
     group.add_argument(
         "--no-nucleation",
@@ -552,7 +607,7 @@ def add_performance_arguments(parser: argparse.ArgumentParser) -> None:
     )
     group.add_argument(
         "--n-procs",
-        type=positive_int,
+        type=nonnegative_int,
         default=0,
         help=(
             "Number of worker processes. 0 means all logical cores; lower it "
@@ -598,12 +653,46 @@ def add_misc_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def make_config(args: argparse.Namespace) -> AnalysisConfig:
+    if args.prefix:
+        if args.top or args.traj:
+            raise ValueError("Use either a positional input or -top/-traj.")
+        path = Path(args.prefix)
+        stem = path.with_suffix("") if path.suffix.lower() in (".tpr", ".xtc") else path
+        if Path(str(stem) + ".tpr").is_file():
+            args.top = str(stem) + ".tpr"
+            xtc = Path(str(stem) + ".xtc")
+            if xtc.is_file():
+                args.traj = str(xtc)
+        elif path.is_file() and path.suffix.lower() != ".xtc":
+            args.top = str(path)
+        else:
+            raise ValueError(f"Cannot resolve input {path}")
+        if args.outdir == "hydrate_analysis":
+            args.outdir = stem.stem + "_analysis"
+        if not (
+            args.no_nucleation
+            or args.skip_hop
+            or args.nucleus_path
+            or args.cage_search == "guest"
+        ):
+            args.nucleus_only = True
+        args.find_cages = True
+    if not args.top:
+        raise ValueError("Supply an input stem or -top.")
+    if args.nucleus_only:
+        args.nucleus_path = True
+        args.no_tracking = args.no_phase_analysis = True
+        args.no_hop_pdb = args.no_cage_pdb = args.no_labels = True
     trajectory = TrajectoryConfig(
         top=args.top,
         traj=args.traj,
         water_selection=args.water_selection,
         oxygen_selection=args.oxygen_selection,
         guest_selection=args.guest_selection,
+        infer_selections=bool(args.prefix),
+        guest_sites=tuple(args.guest_site),
+        framework_br=args.framework_br,
+        br_o_cutoff=args.br_o_cutoff,
         guest_grouping=args.guest_grouping,
         guest_bond_scale=args.guest_bond_scale,
         start=args.start,
@@ -625,6 +714,8 @@ def make_config(args: argparse.Namespace) -> AnalysisConfig:
         cage_pdb_stride=args.cage_pdb_stride,
         cage_stat=args.cage_stat,
         shell_stat=args.shell_stat,
+        write_shell_table=not args.nucleus_only,
+        lifetime_target_ps=args.lifetime_target_ps,md_step_ps=args.md_step_ps,
         make_plots=not args.no_plots,
         write_report=not args.no_report,
     )
@@ -658,6 +749,8 @@ def make_config(args: argparse.Namespace) -> AnalysisConfig:
 
     cage = CageParameters(
         oo_cutoff=args.cage_oo_cutoff,
+        search=args.cage_search,
+        occupancy_radius=args.occupancy_radius,
         guest_radius=args.guest_radius,
         face_radius=args.face_radius,
         min_ring=args.min_ring,
@@ -709,6 +802,15 @@ def make_config(args: argparse.Namespace) -> AnalysisConfig:
     )
 
     nucleation = NucleationParameters(
+        nucleus_path=args.nucleus_path,
+        template=args.template,
+        min_cages=args.nucleus_min_cages,
+        window_ps=args.nucleus_window_ps,
+        horizon_ps=args.nucleus_horizon_ps,
+        gap_ps=args.nucleus_gap_ps,
+        shell_closure=args.nucleus_closure,
+        overlap=args.nucleus_overlap,
+        support=args.nucleus_support,
         enabled=not args.no_nucleation,
         method=args.nucleation_method,
         min_cluster_size=args.nucleation_min_size,
@@ -746,7 +848,7 @@ def make_config(args: argparse.Namespace) -> AnalysisConfig:
         tracking=tracking,
         phase=phase,
         run_hop=not args.skip_hop,
-        find_cages=args.find_cages,
+        find_cages=args.find_cages or args.nucleus_path or args.lifetime_target_ps is not None,
     )
 
 
@@ -757,13 +859,19 @@ def run_analysis(config: AnalysisConfig) -> None:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "committor":
+        from .committor import main as shoot
+
+        return shoot(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    config = make_config(args)
-    config.validate()
+    try:
+        config = make_config(args)
+        config.validate()
+    except ValueError as error:
+        parser.error(str(error))
     config.ensure_output_dirs()
-    config.log()
 
     run_analysis(config)
     return 0

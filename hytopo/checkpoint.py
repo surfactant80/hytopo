@@ -28,12 +28,14 @@ class CheckpointState:
     phase_tracker: Optional[Any]
     nucleation: Optional[Any]
     offsets: dict = None
+    flux: Optional[Any] = None
 
 
 def run_signature(config: Any) -> str:
     """Fingerprint of everything that must match for a resume to be valid."""
     trajectory = config.trajectory
     payload = (
+        "site-frequency-v1",
         os.path.abspath(str(trajectory.top)),
         None if trajectory.traj is None else os.path.abspath(str(trajectory.traj)),
         trajectory.water_selection,
@@ -41,6 +43,9 @@ def run_signature(config: Any) -> str:
         trajectory.guest_selection,
         trajectory.guest_grouping,
         trajectory.guest_bond_scale,
+        trajectory.guest_sites,
+        trajectory.framework_br,
+        trajectory.br_o_cutoff,
         trajectory.start,
         trajectory.stop,
         trajectory.stride,
@@ -48,6 +53,8 @@ def run_signature(config: Any) -> str:
         config.find_cages,
         repr(config.hop),
         repr(config.cage),
+        repr(config.nucleation),
+        repr(config.tracking),repr(config.phase),repr(config.output),
     )
 
     digest = hashlib.sha256()
@@ -67,6 +74,7 @@ def save_checkpoint(
     phase_tracker: Optional[Any],
     nucleation: Optional[Any],
     offsets: Optional[dict] = None,
+    flux: Optional[Any] = None,
 ) -> str:
     path = checkpoint_path(config)
     state = CheckpointState(
@@ -77,6 +85,7 @@ def save_checkpoint(
         phase_tracker=phase_tracker,
         nucleation=nucleation,
         offsets=dict(offsets) if offsets else {},
+        flux=flux,
     )
     temporary = path + ".tmp"
 

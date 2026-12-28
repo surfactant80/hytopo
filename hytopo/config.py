@@ -232,6 +232,8 @@ class CageParameters:
     ice_candidate_prob: float = 0.50
 
     ring_backend: str = "auto"
+    search: str = "auto"
+    occupancy_radius: float = 4.5
 
 
 # ============================================================
@@ -259,6 +261,9 @@ class OutputConfig:
 
     cage_stat: str = "cage_stat.dat"
     shell_stat: str = "guest_shell.dat"
+    write_shell_table: bool = True
+    lifetime_target_ps: Optional[float] = None
+    md_step_ps: Optional[float] = None
     make_plots: bool = True
     write_report: bool = True
 
@@ -343,6 +348,11 @@ class TrajectoryConfig:
     start: int = 0
     stop: Optional[int] = None
     stride: int = 1
+    guest_sites: tuple[str, ...] = ()
+    framework_br: Optional[str] = None
+    br_o_cutoff: Optional[float] = None
+    infer_selections: bool = False
+    source_warning: str = ""
 
     @property
     def oxygen_query(self) -> str:
@@ -368,7 +378,20 @@ class AnalysisConfig:
     find_cages: bool = False
 
     def validate(self) -> None:
-        if self.find_cages and not self.trajectory.guest_selection:
+        if self.cage.search not in ("auto", "guest", "water"):
+            raise ValueError("Invalid cage search mode")
+        if self.cage.occupancy_radius <= 0:
+            raise ValueError("Cage occupancy radius must be positive")
+        traj = self.trajectory
+        if traj.guest_sites and (traj.guest_selection or traj.guest_grouping not in ("auto", "residue")):
+            raise ValueError("Use --guest-site instead of -guest; sites are grouped by residue.")
+        if bool(traj.framework_br) != (traj.br_o_cutoff is not None):
+            raise ValueError("Supply --framework-br and --br-o-cutoff together.")
+        if traj.br_o_cutoff is not None and not traj.br_o_cutoff > 0:
+            raise ValueError("--br-o-cutoff must be positive.")
+        if traj.framework_br and (not self.find_cages or self.cage.search == "guest"):
+            raise ValueError("Framework bromide requires --find-cages and auto or water search.")
+        if self.find_cages and self.cage.search == "guest" and not (traj.guest_selection or traj.guest_sites):
             raise ValueError("--find-cages requires -guest/--guest-selection.")
 
         if self.trajectory.stop is not None and self.trajectory.stop <= self.trajectory.start:
@@ -433,6 +456,20 @@ class AnalysisConfig:
         if not 0.0 <= self.cage.half_min_coverage <= self.cage.half_max_coverage <= 1.0:
             raise ValueError("half coverage thresholds must satisfy 0 <= min <= max <= 1.")
 
+        if self.output.md_step_ps is not None and self.output.lifetime_target_ps is None:
+            raise ValueError("--md-step-ps requires --lifetime-target-ps")
+        if any(x is not None and not x>0 for x in (self.output.md_step_ps,self.output.lifetime_target_ps)):
+            raise ValueError("Lifetime target and MD time step must be positive")
+        nuc = self.nucleation
+        if nuc.template not in ("auto","present","absent"):
+            raise ValueError("template must be auto, present or absent")
+        if nuc.nucleus_path:
+            if not (self.find_cages and nuc.enabled and self.run_hop) or self.cage.search == "guest":
+                raise ValueError("Nucleus path requires HOP, nucleation and auto or water cage search.")
+            if not 0 < nuc.support <= 1 or not 0 < nuc.overlap <= 1 or not 0 <= nuc.shell_closure <= 1:
+                raise ValueError("Invalid nucleus support, overlap or shell closure")
+            if not (nuc.min_cages >= 2 and nuc.window_ps > 0 and nuc.horizon_ps >= 2*nuc.window_ps and nuc.gap_ps >= 0):
+                raise ValueError("Use >=2 cages, a positive window, horizon >= twice the window and nonnegative gap.")
         if self.nucleation.min_cluster_size <= 0:
             raise ValueError("nucleation_min_size must be positive.")
 
@@ -498,7 +535,9 @@ class AnalysisConfig:
         print(f"top:                 {self.trajectory.top}")
         print(f"traj:                {self.trajectory.traj if self.trajectory.traj else self.trajectory.top}")
         print(f"oxygen query:        {self.trajectory.oxygen_query}")
-        print(f"guest selection:     {self.trajectory.guest_selection or 'none'}")
+        print(f"guest selection:     {self.trajectory.guest_selection or self.trajectory.guest_sites or 'none'}")
+        if self.trajectory.framework_br:
+            print(f"framework Br:        {self.trajectory.framework_br} (Br-O {self.trajectory.br_o_cutoff} Å)")
         print(f"guest grouping:      {self.trajectory.guest_grouping}")
         if self.trajectory.guest_grouping in ("auto", "bonded"):
             print(f"guest bond scale:    {self.trajectory.guest_bond_scale}")
@@ -510,6 +549,8 @@ class AnalysisConfig:
         )
         print(f"run HOP:             {self.run_hop}")
         print(f"find cages:          {self.find_cages}")
+        if self.find_cages:
+            print(f"cage search:         {self.cage.search}")
         print(f"exclude liquid:      {self.cage.exclude_liquid}")
         print(f"include ice:         {self.cage.include_ice}")
         print(f"HOP PDB stride:      {self.output.hop_pdb_stride if self.output.write_hop_pdb else 'disabled'}")

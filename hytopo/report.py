@@ -7,6 +7,7 @@ and every number is read back from the tables that were just written, so the
 page can be shared as-is.  The raw data stays in the categorised directories.
 """
 
+from html import escape
 import base64
 import os
 import time
@@ -45,84 +46,20 @@ def _format_number(value: float, digits: int = 3) -> str:
     return f"{value:.{digits}f}"
 
 
-def _plot_phase(path: str, phase_path: str) -> Optional[str]:
+def _plot_phase(path, phase_path):
+    from .figures import phase
+
     names, data = _table_rows(phase_path)
-
-    if data.size == 0 or "time_ps" not in names:
-        return None
-
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except Exception:
-        return None
-
-    time_axis = get_column(names, data, "time_ps")
-    fig, axes = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
-
-    axes[0].plot(time_axis, get_column(names, data, "confidence"), color="#2563eb")
-    axes[0].set_ylabel("Phase confidence")
-    axes[0].set_ylim(0.0, 1.05)
-    axes[0].grid(alpha=0.25)
-
-    axes[1].plot(time_axis, get_column(names, data, "domain_size"), color="#059669")
-    axes[1].set_ylabel("Domain size (cages)")
-    axes[1].grid(alpha=0.25)
-
-    axes[2].plot(time_axis, get_column(names, data, "interface_fraction"), color="#b45309")
-    axes[2].set_ylabel("Outside domain")
-    axes[2].set_xlabel("Time (ps)")
-    axes[2].set_ylim(0.0, 1.0)
-    axes[2].grid(alpha=0.25)
-
-    fig.tight_layout()
-    fig.savefig(path, dpi=180)
-    plt.close(fig)
-    return path
+    if data.size and "time_ps" in names:
+        return phase(names, data, path)
 
 
-def _plot_nucleation(path: str, nucleation_path: str) -> Optional[str]:
+def _plot_nucleation(path, nucleation_path, result):
+    from .figures import hop
+
     names, data = _table_rows(nucleation_path)
-
-    if data.size == 0:
-        return None
-
-    column = None
-
-    for candidate in ("nmax_hyd", "Nmax_hyd"):
-        if candidate in names:
-            column = candidate
-            break
-
-    if column is None:
-        return None
-
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except Exception:
-        return None
-
-    if "time_ps" in names:
-        time_axis = get_column(names, data, "time_ps")
-    elif "time" in names:
-        time_axis = get_column(names, data, "time")
-    else:
-        time_axis = np.arange(data.shape[0], dtype=np.float64)
-
-    fig, ax = plt.subplots(figsize=(10, 3.4))
-    ax.plot(time_axis, get_column(names, data, column), color="#7c3aed")
-    ax.set_xlabel("Time (ps)")
-    ax.set_ylabel("Largest hydrate cluster")
-    ax.grid(alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(path, dpi=180)
-    plt.close(fig)
-    return path
+    if data.size and "time" in names:
+        return hop(names, data, path, result)
 
 
 def _cage_table(cage_stat_path: str) -> tuple[list[str], list[list[str]]]:
@@ -132,11 +69,20 @@ def _cage_table(cage_stat_path: str) -> tuple[list[str], list[list[str]]]:
         return [], []
 
     last = data[-1]
-    skip = {"frame", "n_oxygen", "n_guest"}
+    skip = {
+        "frame",
+        "n_oxygen",
+        "n_guest",
+        "br_containing",
+        "complete_total",
+        "partial_total",
+    }
+    show_empty = "empty_total" in names
+    by_name = dict(zip(names, last))
     rows = []
 
     for index, name in enumerate(names):
-        if name in skip:
+        if name in skip or name.startswith("empty_"):
             continue
 
         value = float(last[index])
@@ -144,16 +90,20 @@ def _cage_table(cage_stat_path: str) -> tuple[list[str], list[list[str]]]:
         if name != "total" and value <= 0:
             continue
 
-        rows.append([name, f"{int(round(value))}"])
+        row = [name, f"{int(round(value))}"]
+        if show_empty:
+            row.append(str(int(by_name.get("empty_" + name, 0))))
+        rows.append(row)
 
     rows.sort(key=lambda item: int(item[1]), reverse=True)
-    return ["Cage type", "Count (last frame)"], rows
+    header = ["Cage type", "Count (last frame)"]
+    if show_empty:
+        header.append("No selected guest")
+    return header, rows
 
 
 def _lifetime_table(lifetime_path: str) -> tuple[list[str], list[list[str]]]:
-    names, data = _table_rows(lifetime_path)
-
-    if data.size == 0 or "dominant_type" not in names:
+    if not os.path.exists(lifetime_path):
         return [], []
 
     # load_table only returns numeric columns; lifetimes are read directly.
@@ -184,7 +134,9 @@ def _lifetime_table(lifetime_path: str) -> tuple[list[str], list[list[str]]]:
                 continue
 
             if np.isfinite(lifetime):
-                buckets.setdefault(row.get("dominant_type", "other"), []).append(lifetime)
+                buckets.setdefault(row.get("dominant_type", "other"), []).append(
+                    lifetime
+                )
 
     rows = []
 
@@ -198,7 +150,12 @@ def _lifetime_table(lifetime_path: str) -> tuple[list[str], list[list[str]]]:
             ]
         )
 
-    return ["Dominant cage type", "Tracks", "Mean lifetime (ps)", "Max lifetime (ps)"], rows
+    return [
+        "Dominant cage type",
+        "Tracks",
+        "Mean observed span (ps)",
+        "Max observed span (ps)",
+    ], rows
 
 
 def _file_tree(outdir: str) -> str:
@@ -222,7 +179,9 @@ def _file_tree(outdir: str) -> str:
 
         for name in entries[:60]:
             size = os.path.getsize(os.path.join(directory, name))
-            lines.append(f"<li><code>{category}/{name}</code> &middot; {size:,} B</li>")
+            lines.append(
+                f"<li><code>{category}/{escape(name)}</code> &middot; {size:,} B</li>"
+            )
 
         if len(entries) > 60:
             lines.append(f"<li>{len(entries) - 60} more files</li>")
@@ -238,11 +197,11 @@ def _html_table(header: list[str], rows: list[list[str]]) -> str:
 
     head = "".join(f"<th>{cell}</th>" for cell in header)
     body = "".join(
-        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
+        "<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>"
+        for row in rows
     )
 
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
-
 
 
 def _cage_quality_section(outdir: str) -> tuple[str, str]:
@@ -275,7 +234,9 @@ def _cage_quality_section(outdir: str) -> tuple[str, str]:
                 row = dict(zip(header, parts))
 
                 try:
-                    buckets.setdefault(row["cage_type"], []).append(float(row["sphericity"]))
+                    buckets.setdefault(row["cage_type"], []).append(
+                        float(row["sphericity"])
+                    )
                     buckets.setdefault(row["cage_type"] + "#radius", []).append(
                         float(row["radius_mean"])
                     )
@@ -312,7 +273,7 @@ def _cage_quality_section(outdir: str) -> tuple[str, str]:
                     recapture += 1
 
     quality_table = _html_table(
-        ["Cage type", "Cages", "Mean sphericity", "Mean radius (A)"],
+        ["Cage type", "Observations", "Mean sphericity", "Mean radius (Å)"],
         quality_rows[:12],
     )
 
@@ -340,25 +301,96 @@ def generate_html_report(
     plot_dir = os.path.join(outdir, "08_plots")
     os.makedirs(plot_dir, exist_ok=True)
 
-    phase_png = _plot_phase(
-        os.path.join(plot_dir, "hydrate_phase_domains.png"),
-        config.output.path("hydrate_phase_timeseries.dat"),
-    )
-    nucleation_png = _plot_nucleation(
-        os.path.join(plot_dir, "nucleation.png"),
-        config.output.path("nucleation_timeseries.dat"),
-    )
+    from .output_layout import NUCLEATION
 
+    plotting = config.output.make_plots
+    phase_png = (
+        _plot_phase(
+            os.path.join(plot_dir, "hydrate_phase_domains.png"),
+            config.output.path("hydrate_phase_timeseries.dat"),
+        )
+        if plotting and phase_tracker
+        else None
+    )
+    nucleation_png = (
+        _plot_nucleation(
+            os.path.join(plot_dir, "nucleation.png"),
+            config.output.path(config.nucleation.timeseries_name, NUCLEATION),
+            nucleation_res,
+        )
+        if plotting and nucleation_res and config.nucleation.write_timeseries
+        else None
+    )
     images = [
-        ("Hydrate order parameter", config.output.path("hydrate_timeseries.png")),
-        ("Cage population by type", config.output.path("cage_counts.png")),
+        (
+            "Water classification, order and weighted cluster size",
+            os.path.join(plot_dir, "hydrate_timeseries.png"),
+        ),
+        (
+            "Cage population by type",
+            os.path.join(plot_dir, "cage_counts.png") if config.find_cages else None,
+        ),
         ("Phase confidence, domain size and interface fraction", phase_png),
-        ("Largest hydrate cluster", nucleation_png),
-        ("Cage transition network", config.output.path("cage_transition_network.png")),
+        (
+            "Global HOP screening: a weighted size threshold, not a critical nucleus",
+            nucleation_png,
+        ),
+        (
+            "Transitions between tracked states",
+            (
+                os.path.join(plot_dir, "cage_transition_network.png")
+                if tracker and (tracker.transitions or tracker.environment_transitions)
+                else None
+            ),
+        ),
+        (
+            "Guest-site changes between saved samples. Entry is positive, exit negative. These counts include flicker; they are not reaction rates.",
+            (
+                os.path.join(plot_dir, "site_pathways.png")
+                if config.find_cages
+                and total_frames > 1
+                and (config.trajectory.guest_selection or config.trajectory.guest_sites)
+                else None
+            ),
+        ),
     ]
-
+    images.append(
+        (
+            ("Tracked transitions" if tracker else "Guest-site transitions")
+            + ". Each band starts in its source colour and points to its destination. Width shows count. Paired values are observed frequencies per ns, not rate constants.",
+            (
+                os.path.join(plot_dir, "cage_transition_pathways.png")
+                if config.find_cages and total_frames > 1
+                else None
+            ),
+        )
+    )
     cards = []
+    message = config.nucleation.template_message
+    names, data = _table_rows(config.output.timeseries_path)
+    overview = ""
+    if len(data):
+        first, last = dict(zip(names, data[0])), dict(zip(names, data[-1]))
+        cards.append(
+            ("Time range", f"{first['Time(ps)']/1000:g}–{last['Time(ps)']/1000:g} ns")
+        )
+        if config.run_hop:
+            cards.append(
+                (
+                    "Hydrate-like waters",
+                    f"{first['H_total']:.1%} → {last['H_total']:.1%}",
+                )
+            )
+        if config.find_cages:
+            from .config import COMPLETE_TYPES
 
+            start, end = [
+                int(sum(row.get(k, 0) for k in COMPLETE_TYPES)) for row in (first, last)
+            ]
+            cards.append(("Closed cages", f"{start} → {end}"))
+            overview = f"Closed-cage change: {end-start:+d}. Counts include unmatched cages; a count difference is not a kinetic rate."
+    if message:
+        cards.append(("Initial state", "Pre-existing hydrate"))
     if phase_tracker is not None and phase_tracker.points:
         last = phase_tracker.points[-1]
         cards.append(("Dominant phase", phase_tracker.dominant_phase.upper()))
@@ -371,22 +403,41 @@ def generate_html_report(
         status = "detected" if nucleation_res.nucleated else "not detected"
 
         if nucleation_res.nucleated:
-            cards.append(("Nucleation", f"{status} @ {nucleation_res.nucleation_time:.0f} ps"))
+            cards.append(
+                (
+                    "Global HOP threshold",
+                    f"{status} @ {nucleation_res.nucleation_time:.0f} ps",
+                )
+            )
         else:
-            cards.append(("Nucleation", status))
+            cards.append(("Global HOP threshold", status))
 
     if tracker is not None and tracker.tracks:
         cards.append(("Tracked cages", str(len(tracker.tracks))))
 
     cards.append(("Frames analysed", str(total_frames)))
-    cards.append(("Wall time", f"{elapsed_time:.1f} s"))
+    cards.append(("Analysis time", f"{elapsed_time:.1f} s"))
 
-    cage_header, cage_rows = _cage_table(config.output.path("cage_stat.dat"))
-    lifetime_header, lifetime_rows = _lifetime_table(
-        config.output.path("cage_lifetime.dat")
+    cage_header, cage_rows = (
+        _cage_table(config.output.cage_stat_path) if config.find_cages else ([], [])
+    )
+    water_search = config.cage.search != "guest"
+    cage_method = (
+        "Trivalent water-ring assembly with edge and Euler closure checks. "
+        f"Closed occupancy: selected centres inside the face planes within {config.cage.occupancy_radius:g} Å. "
+        "Auto mode also classifies incomplete shells at unmatched selected sites unless complete-only."
+        if water_search
+        else "Guest-centred ring assembly by beam search with Euler and connectivity checks."
+    )
+    lifetime_header, lifetime_rows = (
+        _lifetime_table(config.output.path(config.tracking.lifetime_name))
+        if tracker
+        else ([], [])
     )
 
-    quality_table, quality_summary = _cage_quality_section(outdir)
+    quality_table, quality_summary = (
+        _cage_quality_section(outdir) if tracker else ("", "")
+    )
 
     phase_transitions = []
 
@@ -402,16 +453,65 @@ def generate_html_report(
                 ]
             )
 
+    path_note = f"<p class='notice'>{escape(message)}</p>" if message else ""
+    site = getattr(nucleation_res, "path_summary", None)
+    if site:
+        path_note = (
+            f"<p>Local embryo analysis: {site['status']}. {site['interpretation']}</p>"
+        )
+        core = site.get("first_recurring_core")
+        if core:
+            path_note += (
+                f"<p>First recurrent {core['type']} framework: frame {core['frame']}, "
+                f"{core['time_ps']/1000:.3f} ns. Exact water membership recovered in "
+                f"{100*core['window_fraction']:.1f}% of the {site['horizon_ps']/1000:g} ns window.</p>"
+            )
+        if "frame" in site:
+            cards.append(("Local growth candidate", f"{site['time_ps']/1000:.3f} ns"))
+            xyz = ", ".join(f"{x:.2f}" for x in site["center_A"])
+            path_note += (
+                f"<p>Frame {site['frame']}, centre ({xyz}) Å. "
+                f"{site['closed']} closed + {site['partial']} partial; {site['waters']} waters. "
+                "See 05_nucleation for members, snapshots and threshold sensitivity.</p>"
+            )
+        if config.output.make_plots:
+            png = _read_png_base64(
+                os.path.join(outdir, "05_nucleation", "nucleus_path.png")
+            )
+            if png:
+                path_note += f"<figure><img src='data:image/png;base64,{png}' alt='Embryo lineage'></figure>"
+    from .lifetimes import sampling_summary
+
+    obs = sampling_summary(config)
+    sampling_note = ""
+    if obs and obs["runs"]:
+        spacing = (
+            f"{obs['median_dt_ps']:g} ps"
+            if obs["median_dt_ps"] is not None
+            else "unavailable"
+        )
+        sampling_note = (
+            f"<p class='notice'>Median sample interval: {spacing}. "
+            f"{obs['single_sample']:,} of {obs['runs']:,} exact closed-cage runs "
+            f"({obs['single_sample']/obs['runs']:.1%}) appear only once; {obs['boundary']:,} touch a boundary. "
+            "Single detections are unresolved, not zero lifetimes. See 03_tracking/closed_cage_runs.tsv for conditional bounds.</p>"
+        )
+        if plotting and len(obs.get("persistence", [])) >= 2:
+            png = _read_png_base64(os.path.join(plot_dir, "cage_persistence.png"))
+            if png:
+                sampling_note += f"<figure><img src='data:image/png;base64,{png}' alt='Sampling sensitivity'/><figcaption>Continuous and endpoint persistence, and loss of detected runs if sampled more sparsely. The missing fraction is relative to the current trajectory only.</figcaption></figure>"
     image_blocks = []
 
     for title, path in images:
-        encoded = _read_png_base64(path)
+        encoded = _read_png_base64(path) if plotting else None
 
         if encoded:
             image_blocks.append(
                 f"<figure><img src='data:image/png;base64,{encoded}' alt='{title}'/>"
                 f"<figcaption>{title}</figcaption></figure>"
             )
+        else:
+            image_blocks.append("")
 
     card_html = "".join(
         f"<div class='card'><div class='k'>{label}</div><div class='v'>{value}</div></div>"
@@ -419,7 +519,13 @@ def generate_html_report(
     )
 
     generated = time.strftime("%Y-%m-%d %H:%M:%S")
-    top_name = os.path.basename(str(config.trajectory.top))
+    from .summary import overview
+
+    _, chinese = overview(
+        config, nucleation_res, phase_tracker, tracker, total_frames, elapsed_time
+    )
+    zh = escape(chinese).replace("## ", "").replace("# ", "").replace("`", "")
+    top_name = escape(os.path.basename(str(config.trajectory.top)))
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -454,52 +560,63 @@ code {{ font-size: 12px; }}
 ul {{ margin: 2px 0 8px; padding-left: 20px; font-size: 12px; color: #475569; }}
 .muted {{ color: #94a3b8; font-size: 13px; }}
 .note {{ font-size: 12px; color: #64748b; }}
+body {{ max-width:1040px; margin:0 auto; padding:32px; color:#182d39; background:#fafbfb; font-family:system-ui,sans-serif; }}
+h1 {{font-size:29px;letter-spacing:-.7px}} h2 {{border-color:#86ada8;font-size:19px}} .card {{border-radius:4px;border-top:3px solid #3B6E9E}} .card .v {{font-size:17px}}
+.notice {{padding:14px 18px;background:#eef5f3;border-left:4px solid #427b6b}} nav {{margin:15px 0;display:flex;gap:15px;flex-wrap:wrap}} a {{color:#245a81}} figure, table {{break-inside:avoid}} summary {{cursor:pointer}} .note,figcaption {{font-size:13px;color:#405662}} td:not(:first-child) {{font-variant-numeric:tabular-nums}} @media print {{body {{background:white;padding:0}} nav {{display:none}}}}
 </style>
 </head>
 <body>
-<h1>hytopo &mdash; hydrate topology report</h1>
-<div class="sub">{top_name} &middot; generated {generated}</div>
+<h1>HyTopo · Hydrate evolution</h1>
+<div class="sub">{top_name} &middot; generated {generated} &middot; <a href="https://doi.org/10.1021/acs.energyfuels.6c04935">Cite HyTopo · Energy &amp; Fuels</a></div>
 
+<nav><a href="#time">Time evolution</a><a href="#path">Formation &amp; loss</a><a href="#nuc">Nucleation</a><a href="#types">Cage counts</a><a href="#files">Data</a></nav>
 <div class="cards">{card_html}</div>
+<details open><summary>中文结果摘要</summary><pre style="white-space:pre-wrap;line-height:1.65;font-family:inherit">{zh}</pre></details>
+<p class="notice">{escape(message or 'Local growth markers and global order thresholds are not committor estimates.')} {overview}</p>
 
-<h2>1. Time evolution</h2>
+<h2 id="time">1. Time evolution</h2>
 {''.join(block for block in image_blocks[:2])}
 
-<h2>2. Hydrate phase and crystal domains</h2>
+<h2 id="path">Formation and loss of closed cages</h2>
+{image_blocks[6]}
+{image_blocks[5] or '<p class="note">No guest-site plot available for this selection.</p>'}
+{image_blocks[4]}
+<details {"open" if phase_tracker else ""}><summary>2. Hydrate phase and crystal domains</summary>
 <p class="note">Phase is assigned from the cage-centre spatial association:
 cages are linked when they share a validated face, the largest connected
 component is the crystal domain, and the composition is taken over that domain.
 Cages outside the domain are reported as interface / amorphous.</p>
-{image_blocks[2] if len(image_blocks) > 2 else '<p class="muted">No phase data.</p>'}
+{image_blocks[2] or '<p class="muted">No phase plot for this run.</p>'}</details>
 
-<h2>3. Nucleation</h2>
+<h2 id="nuc">3. Nucleation</h2>
+{path_note}
 {image_blocks[3] if len(image_blocks) > 3 else '<p class="muted">No nucleation data.</p>'}
 
-<h2>4. Cage population (last frame)</h2>
+<h2 id="types">4. Cage population (last frame)</h2>
 {_html_table(cage_header, cage_rows)}
 
-<h2>5. Cage lifetimes</h2>
+{sampling_note}
+<details {"open" if tracker else ""}><summary>5–6. Observed track spans, quality and exchange</summary>
 {_html_table(lifetime_header, lifetime_rows)}
 
 <h2>6. Cage shape quality and guest exchange</h2>
 {quality_summary}
-{quality_table}
+{quality_table}</details>
 
 <h2>7. Confirmed phase transitions</h2>
 {_html_table(["Frame", "Time (ps)", "From", "To", "Confidence"], phase_transitions)}
 
-<h2>8. Output files</h2>
+<h2 id="files">8. Output files</h2>
 <p class="note">Raw data is kept in the categorised directories below.
 Tables are tab separated with <code>#</code> comment lines and one header line.</p>
-{_file_tree(outdir)}
+<details><summary>Show files and sizes</summary>{_file_tree(outdir)}</details>
 
 <h2>9. Method notes</h2>
 <ul>
 <li>Guest: one molecule per centre (residue grouping with topology, covalent-bond
 grouping without), see <code>-guest-grouping</code>.</li>
 <li>HOP: local orientational order with a smoothed six-phase probability spectrum.</li>
-<li>Cage: chordless ring perception on the HOP-gated water network, beam-search
-assembly, Euler / connectivity closure check.</li>
+<li>Cage: {cage_method}</li>
 <li>Phase: cage-centre lattice coherence, domain size and interface fraction.</li>
 </ul>
 </body>
